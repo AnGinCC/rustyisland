@@ -4,6 +4,8 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::*;
 use island_core::clipboard::{History, preview};
+use island_core::media::{self, AppFilter, AutoPause};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use island_core::cover::{Cover, Rect};
 use island_core::geometry::{self, Layout, RectF};
 use island_core::motion::{Anim, Spring};
@@ -12,7 +14,7 @@ use island_core::settings::Settings;
 use island_core::state::{Island, Mode, Tab, Timing};
 use windows::Win32::Foundation::HWND;
 
-use crate::win;
+use crate::win::{self, Event, media::{Cmd, Row}, unix_now};
 
 const BG: u32 = 0x0c0c10;
 const TEXT: u32 = 0xf2f2f5;
@@ -90,6 +92,16 @@ struct IslandView {
     click_through: bool,
     feed: Feed,
     history: History,
+    rx: Receiver<Event>,
+    media_cmd: Option<Sender<Cmd>>,
+    rows: Vec<Row>,
+    autopause: AutoPause,
+    filter: AppFilter,
+    toast_access: Option<bool>,
+}
+
+fn history_path() -> Option<std::path::PathBuf> {
+    Some(settings_path()?.with_file_name("clipboard.json"))
 }
 
 impl IslandView {
@@ -110,7 +122,30 @@ impl IslandView {
             }
         })
         .detach();
+        let (tx, rx) = channel();
+        if settings.clipboard {
+            win::clipboard::spawn(tx.clone());
+        }
+        if settings.notifications {
+            win::toasts::spawn(tx.clone());
+        }
+        let media_cmd = settings.music.then(|| win::media::spawn(tx.clone()));
+        // kept on disk only when the user turned that on: copied text can be a password
+        let history = if settings.clipboard_persist {
+            history_path()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .map(|t| History::from_json(&t, settings.clipboard_max as usize))
+                .unwrap_or_default()
+        } else {
+            History::new()
+        };
         IslandView {
+            rx,
+            media_cmd,
+            rows: Vec::new(),
+            autopause: AutoPause::new(),
+            filter: settings.music_app_filter(),
+            toast_access: None,
             island,
             layout,
             monitor,
@@ -121,7 +156,7 @@ impl IslandView {
             last_cover_check: -1.0,
             click_through: true,
             feed: Feed::new(50),
-            history: History::new(),
+            history,
             settings,
         }
     }
@@ -133,6 +168,8 @@ impl IslandView {
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let now = self.now();
         let scale = window.scale_factor();
+
+        self.drain(now);
 
         // full screen / maximized: asked a few times a second, not every frame
         if now - self.last_cover_check > 0.4 {
@@ -178,6 +215,53 @@ impl IslandView {
         cx.notify();
     }
 
+    fn drain(&mut self, now: f64) {
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                Event::Clip(text) => {
+                    if self.history.push(&text, unix_now(), self.settings.clipboard_max as usize) {
+                        self.save_history();
+                    }
+                }
+                Event::Toast(n) => {
+                    if self.feed.push(n) {
+                        self.island.notification(now);
+                    }
+                }
+                Event::ToastAccess(ok) => self.toast_access = Some(ok),
+                Event::Media(rows) => {
+                    self.rows = rows;
+                    let sessions = self.sessions();
+                    let stop = self.autopause.update(&sessions, self.settings.music_pause_others);
+                    if !stop.is_empty() {
+                        self.send(Cmd::Pause(stop));
+                    }
+                }
+            }
+        }
+    }
+
+    fn sessions(&self) -> Vec<media::Session> {
+        self.rows
+            .iter()
+            .map(|r| media::Session { app: r.app.clone(), title: r.title.clone(), artist: r.artist.clone(), playing: r.playing, since: r.since })
+            .collect()
+    }
+
+    fn send(&self, cmd: Cmd) {
+        if let Some(tx) = &self.media_cmd {
+            let _ = tx.send(cmd);
+        }
+    }
+
+    fn save_history(&self) {
+        if self.settings.clipboard_persist {
+            if let Some(p) = history_path() {
+                let _ = std::fs::write(p, self.history.to_json());
+            }
+        }
+    }
+
     /// The island's shape in screen coordinates (logical px).
     fn shape_on_screen(&self, now: f64) -> RectF {
         let r = self.shape_in_window(now);
@@ -204,6 +288,48 @@ impl IslandView {
             }))
     }
 
+    fn music_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let k = self.layout.scale;
+        let sessions = self.sessions();
+        let Some(pick) = media::pick(&sessions, &self.filter) else {
+            return div().text_color(rgb(DIM)).child("Nothing is playing");
+        };
+        let row = self.rows.iter().find(|r| r.app == pick.app).cloned();
+        let Some(row) = row else { return div().text_color(rgb(DIM)).child("Nothing is playing") };
+        let frac = media::progress(row.position, row.duration);
+        let button = |label: &'static str, cmd: fn(String) -> Cmd, app: String, cx: &mut Context<Self>| {
+            div().id(label).px(px(10.0 * k)).py(px(3.0 * k)).rounded_full().bg(rgb(CHIP)).text_color(rgb(TEXT)).child(label).on_click(
+                cx.listener(move |this, _, _, _| {
+                    this.send(cmd(app.clone()));
+                }),
+            )
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0 * k))
+            .child(div().text_color(rgb(TEXT)).text_size(px(16.0 * k)).child(if row.title.is_empty() { row.app.clone() } else { row.title.clone() }))
+            .child(div().text_color(rgb(DIM)).child(row.artist.clone()))
+            .child(
+                div()
+                    .h(px(4.0 * k))
+                    .w_full()
+                    .rounded_full()
+                    .bg(rgb(CHIP))
+                    .child(div().h_full().w(relative(frac)).rounded_full().bg(rgb(ACCENT))),
+            )
+            .child(div().text_color(rgb(DIM)).child(format!("{} / {}", media::clock(row.position), media::clock(row.duration))))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(8.0 * k))
+                    .child(button("Prev", Cmd::Previous, row.app.clone(), cx))
+                    .child(button(if row.playing { "Pause" } else { "Play" }, Cmd::Toggle, row.app.clone(), cx))
+                    .child(button("Next", Cmd::Next, row.app.clone(), cx)),
+            )
+    }
+
     fn open_content(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let k = self.layout.scale;
         let tabs = self.settings.tabs();
@@ -217,31 +343,69 @@ impl IslandView {
             bar = bar.child(self.tab_button(*tab, label, cx));
         }
         let body = match self.island.tab() {
-            Tab::Music => div().child("Nothing is playing").text_color(rgb(DIM)),
+            Tab::Music => self.music_body(cx).into_any_element(),
             Tab::Notifications => {
-                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                let now = unix_now();
                 let mut col = div().flex().flex_col().gap(px(6.0 * k));
                 for n in self.feed.items().take(4) {
+                    let id = n.id;
                     col = col.child(
-                        div().flex().flex_col().child(div().text_color(rgb(TEXT)).child(format!("{}  ·  {}", n.title, n.app))).child(
-                            div().text_color(rgb(DIM)).child(format!("{}  ·  {}", preview(&n.body, 60), ago(now, n.at))),
-                        ),
+                        div()
+                            .id(("notif", id as usize))
+                            .flex()
+                            .flex_col()
+                            .child(div().text_color(rgb(TEXT)).child(format!("{}  ·  {}", n.title, n.app)))
+                            .child(div().text_color(rgb(DIM)).child(format!("{}  ·  {}", preview(&n.body, 60), ago(now, n.at))))
+                            // a click dismisses it from the island (not from Windows)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.feed.remove(id);
+                                cx.notify();
+                            })),
                     );
                 }
                 if self.feed.is_empty() {
-                    col = col.child(div().text_color(rgb(DIM)).child("No notifications"));
+                    let msg = if self.toast_access == Some(false) {
+                        "Windows has not allowed notification access: Settings > Privacy & security > Notifications"
+                    } else {
+                        "No notifications"
+                    };
+                    col = col.child(div().text_color(rgb(DIM)).child(msg));
                 }
-                col
+                col.into_any_element()
             }
             Tab::Clipboard => {
-                let mut col = div().flex().flex_col().gap(px(4.0 * k));
+                let mut col = div().flex().flex_col().gap(px(3.0 * k));
                 for e in self.history.view("").into_iter().take(5) {
-                    col = col.child(div().text_color(rgb(TEXT)).child(preview(&e.text, 70)));
+                    let (id, text, pinned) = (e.id, e.text.clone(), e.pinned);
+                    col = col.child(
+                        div()
+                            .id(("clip", id as usize))
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .text_color(rgb(TEXT))
+                            .child(preview(&e.text, 62))
+                            .child(
+                                div()
+                                    .id(("pin", id as usize))
+                                    .text_color(rgb(if pinned { ACCENT } else { DIM }))
+                                    .child(if pinned { "pinned" } else { "pin" })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.history.toggle_pin(id);
+                                        this.save_history();
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    })),
+                            )
+                            .on_click(cx.listener(move |_, _, _, _| {
+                                win::clipboard::set_text(&text);
+                            })),
+                    );
                 }
                 if self.history.is_empty() {
                     col = col.child(div().text_color(rgb(DIM)).child("Nothing copied yet"));
                 }
-                col
+                col.into_any_element()
             }
         };
         div().size_full().p(px(18.0 * k)).flex().flex_col().gap(px(12.0 * k)).child(bar).child(body)
