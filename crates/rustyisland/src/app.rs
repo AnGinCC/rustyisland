@@ -4,6 +4,10 @@
 //! paced by the display (60, 120, 144 Hz) and not by a timer. A 8 ms poll only reads the pointer and the other inputs and
 //! asks for a frame when something changed.
 
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
@@ -168,6 +172,13 @@ struct IslandView {
     autopause: AutoPause,
     filter: AppFilter,
     toast_access: Option<bool>,
+    imgs: HashMap<usize, (Arc<win::image::Raw>, Arc<RenderImage>)>,
+    toast_icons: HashMap<u32, Arc<win::image::Raw>>,
+    volume: f32,
+    drag_vol: Option<f32>,
+    row_at: Instant,
+    seek_b: Rc<Cell<Bounds<Pixels>>>,
+    vol_b: Rc<Cell<Bounds<Pixels>>>,
 }
 
 impl IslandView {
@@ -242,6 +253,13 @@ impl IslandView {
             autopause: AutoPause::new(),
             filter: settings.music_app_filter(),
             toast_access: None,
+            imgs: HashMap::new(),
+            toast_icons: HashMap::new(),
+            volume: 0.5,
+            drag_vol: None,
+            row_at: Instant::now(),
+            seek_b: Rc::new(Cell::new(Bounds::default())),
+            vol_b: Rc::new(Cell::new(Bounds::default())),
             settings,
         }
     }
@@ -348,14 +366,38 @@ impl IslandView {
                         self.save_history();
                     }
                 }
-                Event::Toast(n) => {
+                Event::Toast(n, icon) => {
+                    let id = n.id;
                     if self.settings.notifications && self.feed.push(n) {
+                        if let Some(i) = icon {
+                            self.keep_img(&i);
+                            self.toast_icons.insert(id, i);
+                        }
                         self.island.notification(now);
+                    }
+                }
+                Event::Volume(v) => {
+                    if self.drag_vol.is_none() {
+                        self.volume = v;
                     }
                 }
                 Event::ToastAccess(ok) => self.toast_access = Some(ok),
                 Event::Media(rows) => {
+                    for r in &rows {
+                        for raw in [&r.cover, &r.blur, &r.icon].into_iter().flatten() {
+                            self.keep_img(raw);
+                        }
+                    }
+                    let live: Vec<usize> = rows
+                        .iter()
+                        .flat_map(|r| [&r.cover, &r.blur, &r.icon])
+                        .flatten()
+                        .map(|a| Arc::as_ptr(a) as usize)
+                        .chain(self.toast_icons.values().map(|a| Arc::as_ptr(a) as usize))
+                        .collect();
+                    self.imgs.retain(|k, _| live.contains(k));
                     self.rows = rows;
+                    self.row_at = Instant::now();
                     let sessions = self.sessions();
                     let stop = self.autopause.update(&sessions, self.settings.music_pause_others);
                     if !stop.is_empty() {
@@ -376,6 +418,21 @@ impl IslandView {
     }
 
     // ------------------------------------------------------------------ data
+
+    fn keep_img(&mut self, raw: &Arc<win::image::Raw>) {
+        let key = Arc::as_ptr(raw) as usize;
+        if self.imgs.contains_key(&key) {
+            return;
+        }
+        if let Some(buf) = image::RgbaImage::from_raw(raw.w, raw.h, raw.bgra.clone()) {
+            let ri = RenderImage::new(vec![image::Frame::new(buf)]);
+            self.imgs.insert(key, (raw.clone(), Arc::new(ri)));
+        }
+    }
+
+    fn pic(&self, raw: &Option<Arc<win::image::Raw>>) -> Option<Arc<RenderImage>> {
+        raw.as_ref().and_then(|r| self.imgs.get(&(Arc::as_ptr(r) as usize))).map(|(_, i)| i.clone())
+    }
 
     fn sessions(&self) -> Vec<media::Session> {
         self.rows
@@ -603,12 +660,20 @@ impl IslandView {
         let Some(row) = self.current_row().cloned() else {
             return div().flex_1().flex().items_center().justify_center().text_color(rgb(DIM)).child("Nothing is playing");
         };
-        let frac = media::progress(row.position, row.duration);
+        let pos = if row.playing {
+            (row.position + self.row_at.elapsed().as_secs_f64()).min(if row.duration > 0.0 { row.duration } else { f64::MAX })
+        } else {
+            row.position
+        };
+        let frac = media::progress(pos, row.duration);
         let app = row.app.clone();
+        let cover = self.pic(&row.cover);
+        let blur = self.pic(&row.blur);
+        let icon = self.pic(&row.icon);
         let ctl = |id: &'static str, icon: &'static str, size: f32, cmd: fn(String) -> Cmd, app: String, cx: &mut Context<Self>| {
             div()
                 .id(id)
-                .size(px(size * 1.5 * k))
+                .size(px(size * 1.7 * k))
                 .rounded_lg()
                 .flex()
                 .items_center()
@@ -620,25 +685,48 @@ impl IslandView {
                     let _ = this.media_cmd.send(cmd(app.clone()));
                 }))
         };
+        let seek_b = self.seek_b.clone();
+        let seek_b2 = self.seek_b.clone();
+        let vol_b = self.vol_b.clone();
+        let vol_b2 = self.vol_b.clone();
+        let vol = self.drag_vol.unwrap_or(self.volume);
+        let seek_app = app.clone();
+        let dur = row.duration;
+        let vol_icon = if vol <= 0.01 { "icons/volume-x.svg" } else if vol < 0.5 { "icons/volume-1.svg" } else { "icons/volume-2.svg" };
+        let cover_el = div()
+            .size(px(60.0 * k))
+            .flex_none()
+            .relative()
+            .child(match cover {
+                Some(c) => img(c).size_full().rounded_lg().object_fit(ObjectFit::Cover).into_any_element(),
+                None => div().size_full().rounded_lg().bg(rgb(CHIP)).flex().items_center().justify_center().child(Self::icon("icons/music.svg", 24.0 * k, DIM)).into_any_element(),
+            })
+            .when_some(icon, |d, i| {
+                d.child(div().absolute().right(px(-4.0 * k)).bottom(px(-4.0 * k)).size(px(20.0 * k)).rounded_md().overflow_hidden().child(img(i).size_full()))
+            });
         div()
             .flex_1()
+            .relative()
             .flex()
             .flex_col()
             .justify_between()
+            .when_some(blur, |d, b| {
+                d.child(div().absolute().top_0().left_0().size_full().rounded_xl().overflow_hidden().child(img(b).size_full().object_fit(ObjectFit::Cover).opacity(0.55)))
+            })
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(14.0 * k))
-                    .child(div().size(px(64.0 * k)).flex_none().rounded_lg().bg(rgb(CHIP)))
+                    .child(cover_el)
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(0.0))
                             .flex()
                             .flex_col()
-                            .child(div().truncate().text_size(px(15.0 * k)).text_color(rgb(TEXT)).child(if row.title.is_empty() { row.app.clone() } else { row.title.clone() }))
+                            .child(div().truncate().text_size(px(15.0 * k)).font_weight(FontWeight::BOLD).text_color(rgb(TEXT)).child(if row.title.is_empty() { row.app.clone() } else { row.title.clone() }))
                             .child(div().truncate().text_color(rgb(DIM)).child(row.artist.clone())),
                     )
                     .child(
@@ -646,35 +734,117 @@ impl IslandView {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .child(ctl("prev", "icons/rewind.svg", 16.0, Cmd::Previous, app.clone(), cx))
-                            .child(ctl("toggle", if row.playing { "icons/pause.svg" } else { "icons/play.svg" }, 20.0, Cmd::Toggle, app.clone(), cx))
-                            .child(ctl("next", "icons/fast-forward.svg", 16.0, Cmd::Next, app.clone(), cx)),
+                            .child(ctl("prev", "icons/rewind.svg", 14.0, Cmd::Previous, app.clone(), cx))
+                            .child(ctl("toggle", if row.playing { "icons/pause.svg" } else { "icons/play.svg" }, 18.0, Cmd::Toggle, app.clone(), cx))
+                            .child(ctl("next", "icons/fast-forward.svg", 14.0, Cmd::Next, app.clone(), cx)),
                     ),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0 * k))
+                    .gap(px(6.0 * k))
                     .child(
                         div()
-                            .h(px(4.0 * k))
+                            .id("seek")
+                            .h(px(12.0 * k))
                             .w_full()
-                            .rounded_full()
-                            .bg(rgba(0xffffff26))
-                            .child(div().h_full().w(relative(frac)).rounded_full().bg(rgba(0xffffffd0))),
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .relative()
+                            .child(canvas(move |b, _, _| seek_b.set(b), |_, _, _, _| {}).absolute().size_full())
+                            .child(
+                                div()
+                                    .h(px(4.0 * k))
+                                    .w_full()
+                                    .rounded_full()
+                                    .bg(rgba(0xffffff26))
+                                    .child(div().h_full().w(relative(frac)).rounded_full().bg(rgba(0xffffffd8))),
+                            )
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                let b = seek_b2.get();
+                                let w = f32::from(b.size.width).max(1.0);
+                                let f = ((f32::from(ev.position.x) - f32::from(b.origin.x)) / w).clamp(0.0, 1.0) as f64;
+                                if dur > 0.0 {
+                                    let _ = this.media_cmd.send(Cmd::Seek(seek_app.clone(), f * dur));
+                                    this.row_at = Instant::now();
+                                    if let Some(r) = this.rows.iter_mut().find(|r| r.app == seek_app) {
+                                        r.position = f * dur;
+                                    }
+                                }
+                                cx.stop_propagation();
+                                cx.notify();
+                            })),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_row()
-                            .justify_between()
+                            .items_center()
                             .text_size(px(11.0 * k))
                             .text_color(rgb(DIM))
-                            .child(media::clock(row.position))
-                            .child(format!("-{}", media::clock((row.duration - row.position).max(0.0)))),
+                            .child(div().w(px(44.0 * k)).child(media::clock(pos)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(6.0 * k))
+                                    .child(Self::icon(vol_icon, 13.0 * k, DIM))
+                                    .child(
+                                        div()
+                                            .id("vol")
+                                            .h(px(12.0 * k))
+                                            .w(px(90.0 * k))
+                                            .flex()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .relative()
+                                            .child(canvas(move |b, _, _| vol_b.set(b), |_, _, _, _| {}).absolute().size_full())
+                                            .child(
+                                                div()
+                                                    .h(px(4.0 * k))
+                                                    .w_full()
+                                                    .rounded_full()
+                                                    .bg(rgba(0xffffff26))
+                                                    .child(div().h_full().w(relative(vol)).rounded_full().bg(rgba(0xffffffd8))),
+                                            )
+                                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                                this.set_vol(&vol_b2.get(), ev.position.x);
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            }))
+                                            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                                                if this.drag_vol.is_some() && ev.pressed_button == Some(MouseButton::Left) {
+                                                    let b = this.vol_b.get();
+                                                    this.set_vol(&b, ev.position.x);
+                                                    cx.notify();
+                                                } else if this.drag_vol.is_some() {
+                                                    this.drag_vol = None;
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                                this.drag_vol = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .when(self.drag_vol.is_some(), |d| d.child(div().w(px(30.0 * k)).child(format!("{}%", (vol * 100.0).round() as i32)))),
+                            )
+                            .child(div().w(px(50.0 * k)).flex().justify_end().child(format!("-{}", media::clock((row.duration - pos).max(0.0))))),
                     ),
             )
+    }
+
+    fn set_vol(&mut self, b: &Bounds<Pixels>, x: Pixels) {
+        let w = f32::from(b.size.width).max(1.0);
+        let v = ((f32::from(x) - f32::from(b.origin.x)) / w).clamp(0.0, 1.0);
+        self.drag_vol = Some(v);
+        self.volume = v;
+        let _ = self.media_cmd.send(Cmd::Volume(v));
     }
 
     fn notif_card(&self, n: &island_core::notifications::Notif, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
@@ -691,8 +861,9 @@ impl IslandView {
             .p(px(8.0 * k))
             .rounded_xl()
             .bg(rgba(0xffffff12))
-            .child(
-                div()
+            .child(match self.toast_icons.get(&id).and_then(|r| self.pic(&Some(r.clone()))) {
+                Some(i) => div().size(px(34.0 * k)).flex_none().rounded_lg().overflow_hidden().child(img(i).size_full()).into_any_element(),
+                None => div()
                     .size(px(34.0 * k))
                     .flex_none()
                     .rounded_lg()
@@ -702,8 +873,9 @@ impl IslandView {
                     .bg(rgb(0xf2a20c))
                     .text_color(rgb(0x1a1204))
                     .text_size(px(16.0 * k))
-                    .child(initial),
-            )
+                    .child(initial)
+                    .into_any_element(),
+            })
             .child(
                 div()
                     .flex_1()
@@ -1002,14 +1174,18 @@ impl IslandView {
         let k = self.layout.scale;
         let row = self.current_row();
         let title = row.map(|r| if r.title.is_empty() { r.app.clone() } else { r.title.clone() }).unwrap_or_default();
+        let thumb = row.and_then(|r| self.pic(&r.cover).or_else(|| self.pic(&r.icon)));
         div()
             .size_full()
-            .px(px(8.0 * k))
+            .px(px(7.0 * k))
             .flex()
             .flex_row()
             .items_center()
             .gap(px(8.0 * k))
-            .child(div().size(px(20.0 * k)).flex_none().rounded_md().bg(rgb(CHIP)))
+            .child(match thumb {
+                Some(t) => div().size(px(20.0 * k)).flex_none().rounded_md().overflow_hidden().child(img(t).size_full().object_fit(ObjectFit::Cover)).into_any_element(),
+                None => div().size(px(20.0 * k)).flex_none().rounded_md().bg(rgb(CHIP)).into_any_element(),
+            })
             .child(div().flex_1().min_w(px(0.0)).truncate().text_size(px(12.0 * k)).text_color(rgb(TEXT)).child(title))
             .child(Self::icon("icons/ellipsis.svg", 14.0 * k, DIM))
     }
