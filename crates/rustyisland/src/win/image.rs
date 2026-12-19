@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use windows::Storage::Streams::{DataReader, RandomAccessStreamReference};
+use windows::Storage::Streams::{DataReader, IRandomAccessStreamReference};
 
 /// BGRA, premultiplied alpha not applied (GPUI takes straight BGRA like the rest of its images).
 #[derive(Debug)]
@@ -13,7 +13,8 @@ pub struct Raw {
 }
 
 /// All the bytes behind a stream reference (the file a thumbnail is).
-pub fn read_stream(r: &RandomAccessStreamReference) -> Option<Vec<u8>> {
+pub fn read_stream<T: windows::core::Interface>(r: &T) -> Option<Vec<u8>> {
+    let r: IRandomAccessStreamReference = r.cast().ok()?;
     let stream = r.OpenReadAsync().ok()?.join().ok()?;
     let size = stream.Size().ok()? as u32;
     if size == 0 || size > 16 * 1024 * 1024 {
