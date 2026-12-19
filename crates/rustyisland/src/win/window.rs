@@ -112,3 +112,30 @@ pub fn set_focusable(hwnd: HWND, focusable: bool) {
         }
     }
 }
+
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint};
+use windows::Win32::Foundation::{POINT as Pt, RECT};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+/// The monitor under a point (physical px): its rectangle and its scale (1.0 = 96 dpi).
+pub fn monitor_at(x: i32, y: i32) -> Option<((i32, i32, i32, i32), f32)> {
+    unsafe {
+        let mon = MonitorFromPoint(Pt { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+            return None;
+        }
+        let (mut dx, mut dy) = (96u32, 96u32);
+        let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+        let r = mi.rcMonitor;
+        Some(((r.left, r.top, r.right, r.bottom), dx as f32 / 96.0))
+    }
+}
+
+/// Where the window is, physical px: (x, y, w, h).
+pub fn placement(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut r).ok()? };
+    Some((r.left, r.top, r.right - r.left, r.bottom - r.top))
+}
