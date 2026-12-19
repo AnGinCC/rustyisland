@@ -28,7 +28,7 @@ pub fn spawn(tx: Tx) {
             let _ = tx.send(Event::ToastAccess(false));
             return;
         };
-        let allowed = listener.RequestAccessAsync().and_then(|o| o.get()).map(|s| s == UserNotificationListenerAccessStatus::Allowed).unwrap_or(false);
+        let allowed = listener.RequestAccessAsync().and_then(|o| o.join()).map(|s| s == UserNotificationListenerAccessStatus::Allowed).unwrap_or(false);
         let _ = tx.send(Event::ToastAccess(allowed));
         if !allowed {
             return;
@@ -36,7 +36,7 @@ pub fn spawn(tx: Tx) {
         let mut known: HashSet<u32> = HashSet::new();
         let mut first = true;
         loop {
-            if let Ok(list) = listener.GetNotificationsAsync(NotificationKinds::Toast).and_then(|o| o.get()) {
+            if let Ok(list) = listener.GetNotificationsAsync(NotificationKinds::Toast).and_then(|o| o.join()) {
                 let mut now_ids = HashSet::new();
                 for n in list {
                     let Ok(id) = n.Id() else { continue };

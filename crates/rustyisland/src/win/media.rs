@@ -44,7 +44,7 @@ fn read(mgr: &Manager, clock: &Instant, seen: &mut HashMap<String, (bool, f64)>)
         let app = app.to_string();
         let (mut title, mut artist) = (String::new(), String::new());
         if let Ok(op) = s.TryGetMediaPropertiesAsync() {
-            if let Ok(p) = op.get() {
+            if let Ok(p) = op.join() {
                 title = p.Title().map(|t| t.to_string()).unwrap_or_default();
                 artist = p.Artist().map(|t| t.to_string()).unwrap_or_default();
             }
@@ -71,7 +71,7 @@ pub fn spawn(tx: Tx) -> mpsc::Sender<Cmd> {
     let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
     std::thread::spawn(move || {
         super::init_com();
-        let Some(mgr) = Manager::RequestAsync().ok().and_then(|op| op.get().ok()) else { return };
+        let Some(mgr) = Manager::RequestAsync().ok().and_then(|op| op.join().ok()) else { return };
         let clock = Instant::now();
         let mut seen = HashMap::new();
         loop {
@@ -80,23 +80,23 @@ pub fn spawn(tx: Tx) -> mpsc::Sender<Cmd> {
             match cmd {
                 Ok(Cmd::Toggle(app)) => {
                     if let Some(s) = find(&mgr, &app) {
-                        let _ = s.TryTogglePlayPauseAsync().and_then(|o| o.get());
+                        let _ = s.TryTogglePlayPauseAsync().and_then(|o| o.join());
                     }
                 }
                 Ok(Cmd::Next(app)) => {
                     if let Some(s) = find(&mgr, &app) {
-                        let _ = s.TrySkipNextAsync().and_then(|o| o.get());
+                        let _ = s.TrySkipNextAsync().and_then(|o| o.join());
                     }
                 }
                 Ok(Cmd::Previous(app)) => {
                     if let Some(s) = find(&mgr, &app) {
-                        let _ = s.TrySkipPreviousAsync().and_then(|o| o.get());
+                        let _ = s.TrySkipPreviousAsync().and_then(|o| o.join());
                     }
                 }
                 Ok(Cmd::Pause(apps)) => {
                     for app in apps {
                         if let Some(s) = find(&mgr, &app) {
-                            let _ = s.TryPauseAsync().and_then(|o| o.get());
+                            let _ = s.TryPauseAsync().and_then(|o| o.join());
                         }
                     }
                 }
