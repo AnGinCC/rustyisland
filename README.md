@@ -13,7 +13,7 @@ It sits at the top of the screen and opens when you hover it. Three things, done
 | Setting | Options |
 | --- | --- |
 | Style | Notch (flush with the top edge) or Pill (floating, with a gap to the top edge) |
-| Backdrop | solid dark for now; HyperGlass, Mica and Acrylic are in the settings file but not drawn yet |
+| Backdrop | HyperGlass and Acrylic use the system blur with a dark tint (not rustyfiles' own glass engine), Mica and Mica Alt use the system material, Solid is plain dark |
 | Size | 60 % to 160 % |
 | Opening | on hover (with a delay you set) or on click |
 | Full screen | hides while a video or game is full screen |
@@ -50,5 +50,7 @@ MIT licensed.
 
 ## Status
 
-0.1.0 is experimental: it builds and its logic is tested, but it has had little time on real PCs. Not done yet: the
-backdrops, clipboard search, a settings window (edit `settings.toml`), several monitors.
+0.2.0 is experimental: it builds in CI and its logic is unit-tested, but it has had little time on real PCs.
+New in 0.2: Settings tab in the island, clipboard search, several monitors (follows the pointer), cover art + player
+icon + seek + volume, a mini bar while a song plays, backdrops, hides for maximized windows (optional), single instance
+(starting it again opens Settings), `rustyisland.exe --quit`, log at `%APPDATA%\rustyisland\log.txt`.
