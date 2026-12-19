@@ -36,6 +36,10 @@ pub fn spawn(tx: Tx) {
         let mut known: HashSet<u32> = HashSet::new();
         let mut first = true;
         loop {
+            if !super::TOASTS_ON.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(800));
+                continue;
+            }
             if let Ok(list) = listener.GetNotificationsAsync(NotificationKinds::Toast).and_then(|o| o.join()) {
                 let mut now_ids = HashSet::new();
                 for n in list {

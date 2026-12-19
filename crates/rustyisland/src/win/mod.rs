@@ -2,8 +2,11 @@
 
 pub mod clipboard;
 pub mod cover;
+pub mod instance;
+pub mod log;
 pub mod media;
 pub mod toasts;
+pub mod startup;
 pub mod window;
 
 use island_core::notifications::Notif;
@@ -15,7 +18,17 @@ pub enum Event {
     /// Windows refused (or allowed) reading notifications.
     ToastAccess(bool),
     Media(Vec<media::Row>),
+    /// A second start of the program: show the settings.
+    OpenSettings,
+    Quit,
 }
+
+use std::sync::atomic::AtomicBool;
+
+/// The settings' switches, read by the background threads: a feature that is off does not even look.
+pub static CLIPBOARD_ON: AtomicBool = AtomicBool::new(true);
+pub static TOASTS_ON: AtomicBool = AtomicBool::new(true);
+pub static MUSIC_ON: AtomicBool = AtomicBool::new(true);
 
 pub type Tx = std::sync::mpsc::Sender<Event>;
 

@@ -9,7 +9,7 @@ use windows::Win32::UI::Shell::{
     QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, IsZoomed,
+    GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, WS_CAPTION, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, IsZoomed,
 };
 
 /// Windows that are the shell itself: the desktop, the taskbar. Full screen over them means nothing.
@@ -76,6 +76,7 @@ pub fn current(island_monitor: Option<Rect>) -> Cover {
             zoomed: IsZoomed(hwnd).as_bool(),
             ignored,
             shell_says_full_screen,
+            has_caption: (GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_CAPTION.0) == WS_CAPTION.0,
         })
     }
 }

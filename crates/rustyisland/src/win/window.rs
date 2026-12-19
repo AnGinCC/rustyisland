@@ -42,3 +42,73 @@ pub fn cursor() -> Option<(i32, i32)> {
     unsafe { GetCursorPos(&mut p).ok()? };
     Some((p.x, p.y))
 }
+
+use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, HRGN, RGN_AND, RGN_OR};
+use windows::Win32::UI::WindowsAndMessaging::{SWP_NOZORDER, SetForegroundWindow, SetWindowRgn};
+
+/// Clips the window to the island's shape: whatever the window holds outside it (transparent margin, a backdrop that would
+/// otherwise fill the whole window, a stray white frame) is simply not there. Physical px, window coordinates.
+/// `top` and `bottom` are the corner radii.
+pub fn set_region(hwnd: HWND, x0: i32, y0: i32, x1: i32, y1: i32, top: i32, bottom: i32) {
+    unsafe {
+        let h = (y1 - y0).max(1);
+        let mid = y0 + h / 2;
+        let cap = |r: i32| r.clamp(0, h / 2).min((x1 - x0) / 2);
+        let (top, bottom) = (cap(top), cap(bottom));
+        // the upper half with the top radius, the lower half with the bottom radius
+        let part = |radius: i32, ya: i32, yb: i32| -> HRGN {
+            let round = if radius > 0 {
+                CreateRoundRectRgn(x0, y0, x1 + 1, y1 + 1, radius * 2, radius * 2)
+            } else {
+                CreateRectRgn(x0, y0, x1, y1)
+            };
+            let slab = CreateRectRgn(x0, ya, x1, yb);
+            let _ = CombineRgn(Some(round), Some(round), Some(slab), RGN_AND);
+            let _ = DeleteObject(slab.into());
+            round
+        };
+        let upper = part(top, y0, mid);
+        let lower = part(bottom, mid, y1);
+        let _ = CombineRgn(Some(upper), Some(upper), Some(lower), RGN_OR);
+        let _ = DeleteObject(lower.into());
+        // the window owns the region from here on
+        SetWindowRgn(hwnd, Some(upper), true);
+    }
+}
+
+/// Nothing of the window is shown (a full-screen program is in front).
+pub fn clear_region(hwnd: HWND) {
+    unsafe {
+        let empty = CreateRectRgn(0, 0, 0, 0);
+        SetWindowRgn(hwnd, Some(empty), true);
+    }
+}
+
+/// Moves and sizes the window, in physical px.
+pub fn place(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
+    unsafe {
+        let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+/// Another program's window can take the top of the stack (a maximized one, a menu): say it again now and then.
+pub fn keep_on_top(hwnd: HWND) {
+    unsafe {
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
+/// The island takes keyboard focus while a text field is in use (the clipboard search), and gives it back after.
+pub fn set_focusable(hwnd: HWND, focusable: bool) {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let bit = WS_EX_NOACTIVATE.0 as isize;
+        let new = if focusable { ex & !bit } else { ex | bit };
+        if new != ex {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new);
+        }
+        if focusable {
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+}

@@ -86,6 +86,9 @@ pub fn spawn(tx: Tx) {
                 continue;
             }
             last = now;
+            if !super::CLIPBOARD_ON.load(std::sync::atomic::Ordering::Relaxed) {
+                continue;
+            }
             if let Some(text) = read_text() {
                 if tx.send(Event::Clip(text)).is_err() {
                     return;
