@@ -12,6 +12,12 @@ use windows::UI::Notifications::{KnownNotificationBindings, NotificationKinds, U
 
 use super::{Event, Tx, unix_now};
 
+fn logo(n: &UserNotification) -> Option<std::sync::Arc<super::image::Raw>> {
+    let info = n.AppInfo().ok()?.DisplayInfo().ok()?;
+    let r = info.GetLogo(windows::Foundation::Size { Width: 64.0, Height: 64.0 }).ok()?;
+    super::image::decode(&super::image::read_stream(&r)?, 96)
+}
+
 fn convert(n: &UserNotification) -> Option<Notif> {
     let app = n.AppInfo().ok()?.DisplayInfo().ok()?.DisplayName().ok()?.to_string();
     let binding = n.Notification().ok()?.Visual().ok()?.GetBinding(&KnownNotificationBindings::ToastGeneric().ok()?).ok()?;
@@ -48,7 +54,7 @@ pub fn spawn(tx: Tx) {
                     // what was already in the Action Center when the island started is not news
                     if !first && !known.contains(&id) {
                         if let Some(notif) = convert(&n) {
-                            if tx.send(Event::Toast(notif)).is_err() {
+                            if tx.send(Event::Toast(notif, logo(&n))).is_err() {
                                 return;
                             }
                         }

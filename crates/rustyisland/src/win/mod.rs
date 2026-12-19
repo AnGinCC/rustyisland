@@ -1,11 +1,14 @@
 //! Everything that talks to Windows. Only built on Windows; the logic it feeds lives in `island-core`.
 
+pub mod appicon;
 pub mod clipboard;
 pub mod cover;
+pub mod image;
 pub mod instance;
 pub mod log;
 pub mod media;
 pub mod toasts;
+pub mod volume;
 pub mod startup;
 pub mod window;
 
@@ -14,7 +17,10 @@ use island_core::notifications::Notif;
 /// What the background threads tell the view. The view drains them every frame.
 pub enum Event {
     Clip(String),
-    Toast(Notif),
+    /// A toast, and the picture of the app that sent it.
+    Toast(Notif, Option<std::sync::Arc<image::Raw>>),
+    /// The speakers' volume, 0 to 1.
+    Volume(f32),
     /// Windows refused (or allowed) reading notifications.
     ToastAccess(bool),
     Media(Vec<media::Row>),
