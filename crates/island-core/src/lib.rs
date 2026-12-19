@@ -5,6 +5,7 @@
 
 pub mod clipboard;
 pub mod geometry;
+pub mod media;
 pub mod motion;
 pub mod notifications;
 pub mod settings;

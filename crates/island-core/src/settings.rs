@@ -3,6 +3,9 @@
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::media::FilterMode;
+use crate::media::AppFilter;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Style {
@@ -63,6 +66,12 @@ pub struct Settings {
     /// How long a new notification shows in the closed island, in seconds (2 to 15).
     pub notification_seconds: u32,
     pub music: bool,
+    /// When a player starts (a video in the browser, say), the others that were playing are paused.
+    pub music_pause_others: bool,
+    /// Which players the music tab may show: everything, only the listed ones, or everything but the listed ones.
+    pub music_filter: FilterMode,
+    /// The players named in the filter (`Spotify.exe`, `Chrome`, ...); a name matches a player however Windows spells it.
+    pub music_apps: Vec<String>,
     pub clipboard: bool,
     /// How many clipboard entries are kept (10 to 500). Pinned ones are never dropped.
     pub clipboard_max: u32,
@@ -88,6 +97,9 @@ impl Default for Settings {
             notifications: true,
             notification_seconds: 5,
             music: true,
+            music_pause_others: false,
+            music_filter: FilterMode::Off,
+            music_apps: Vec::new(),
             clipboard: true,
             clipboard_max: 100,
             clipboard_persist: false,
@@ -117,6 +129,10 @@ impl Settings {
 
     pub fn to_toml(&self) -> String {
         toml::to_string_pretty(self).unwrap_or_default()
+    }
+
+    pub fn music_app_filter(&self) -> AppFilter {
+        AppFilter::new(self.music_filter, self.music_apps.clone())
     }
 
     /// The tabs that are switched on, in the order they are shown.
@@ -170,6 +186,16 @@ mod tests {
     fn round_trips() {
         let s = Settings { style: Style::Pill, backdrop: Backdrop::Acrylic, music: false, ..Settings::default() };
         assert_eq!(Settings::parse(&s.to_toml()).unwrap(), s);
+    }
+
+    #[test]
+    fn music_filter_and_pause_others_read_from_the_file() {
+        let s = Settings::parse("music_pause_others = true\nmusic_filter = \"block\"\nmusic_apps = [\"chrome\", \"msedge\"]\n").unwrap();
+        assert!(s.music_pause_others);
+        let f = s.music_app_filter();
+        assert!(!f.allows("Chrome") && f.allows("Spotify.exe"));
+        assert!(!Settings::default().music_pause_others, "off until asked for: it pauses other programs");
+        assert!(Settings::parse("music_filter = \"sometimes\"").is_err());
     }
 
     #[test]
