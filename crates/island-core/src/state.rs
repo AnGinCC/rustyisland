@@ -9,6 +9,8 @@ pub enum Tab {
     Music,
     Notifications,
     Clipboard,
+    /// The gear: the island's own settings. Always available.
+    Settings,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -41,6 +41,8 @@ pub struct Foreground {
     pub ignored: bool,
     /// Windows says a full-screen program runs (`SHQueryUserNotificationState`: busy, D3D full screen, presentation).
     pub shell_says_full_screen: bool,
+    /// The window has a title bar (`WS_CAPTION`). A program that is really full screen has none.
+    pub has_caption: bool,
 }
 
 /// A window that covers its whole monitor is full screen, even when it is not styled as maximized (borderless games).
@@ -48,6 +50,11 @@ pub struct Foreground {
 pub fn classify(f: &Foreground) -> Cover {
     if f.ignored {
         return Cover::None;
+    }
+    // A maximized window with a title bar is only maximized, even when it covers the whole monitor (taskbar set to hide itself,
+    // or on another side): the island must stay for it. Only a window without a title bar is full screen.
+    if f.zoomed && f.has_caption {
+        return Cover::Maximized;
     }
     if f.shell_says_full_screen || f.window.covers(&f.monitor) {
         return Cover::FullScreen;
@@ -62,7 +69,7 @@ mod tests {
     const MON: Rect = Rect { left: 0, top: 0, right: 1920, bottom: 1080 };
 
     fn fg(window: Rect, zoomed: bool) -> Foreground {
-        Foreground { window, monitor: MON, zoomed, ignored: false, shell_says_full_screen: false }
+        Foreground { window, monitor: MON, zoomed, ignored: false, shell_says_full_screen: false, has_caption: zoomed }
     }
 
     #[test]
@@ -79,6 +86,14 @@ mod tests {
     fn maximized_window_with_invisible_borders_is_still_only_maximized() {
         // Windows 10 maximized windows extend 8 px past the work area on three sides, but not over the taskbar
         assert_eq!(classify(&fg(Rect::new(-8, -8, 1928, 1048), true)), Cover::Maximized);
+    }
+
+    #[test]
+    fn maximized_over_a_hidden_taskbar_is_still_maximized() {
+        // the window covers the whole monitor, but it has a title bar and is zoomed
+        let mut f = fg(Rect::new(-8, -8, 1928, 1088), true);
+        f.shell_says_full_screen = true;
+        assert_eq!(classify(&f), Cover::Maximized);
     }
 
     #[test]

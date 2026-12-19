@@ -55,9 +55,11 @@ impl RectF {
 /// Design sizes at 100 %.
 pub const CLOSED_NOTCH: (f32, f32) = (196.0, 34.0);
 pub const CLOSED_PILL: (f32, f32) = (176.0, 34.0);
-pub const OPEN_SIZE: (f32, f32) = (600.0, 214.0);
+pub const OPEN_SIZE: (f32, f32) = (380.0, 300.0);
+/// The closed island while a song plays: the cover, the title, and a menu: a bar a little wider than the closed one.
+pub const MINI_SIZE: (f32, f32) = (250.0, 32.0);
 /// Peek: the closed island widened a little to show a new notification's title.
-pub const PEEK_SIZE: (f32, f32) = (360.0, 56.0);
+pub const PEEK_SIZE: (f32, f32) = (380.0, 66.0);
 /// The transparent margin around the open island for its shadow.
 pub const SHADOW_MARGIN: f32 = 36.0;
 
@@ -68,6 +70,7 @@ pub struct Layout {
     /// The island's three shapes, in window coordinates.
     pub closed: RectF,
     pub peek: RectF,
+    pub mini: RectF,
     pub open: RectF,
     /// Corner radii of the shape (top, bottom), logical px, at each end of the animation.
     pub closed_radii: (f32, f32),
@@ -86,6 +89,7 @@ pub fn layout(style: Style, size_percent: u32, pill_gap: u32, monitor: RectF) ->
     let (cw, ch) = (cw * k, ch * k);
     let (ow, oh) = (OPEN_SIZE.0 * k, OPEN_SIZE.1 * k);
     let (pw, ph) = (PEEK_SIZE.0 * k, PEEK_SIZE.1 * k);
+    let (mw, mh) = (MINI_SIZE.0 * k, MINI_SIZE.1 * k);
     let margin = SHADOW_MARGIN * k;
 
     let win_w = ow + 2.0 * margin;
@@ -99,7 +103,19 @@ pub fn layout(style: Style, size_percent: u32, pill_gap: u32, monitor: RectF) ->
         Style::Notch => ((0.0, ch * 0.5), (0.0, 28.0 * k)),
         Style::Pill => ((ch * 0.5, ch * 0.5), (30.0 * k, 30.0 * k)),
     };
-    Layout { window, closed: rect(cw, ch), peek: rect(pw, ph), open: rect(ow, oh), closed_radii, open_radii, scale: k }
+    Layout { window, closed: rect(cw, ch), peek: rect(pw, ph), mini: rect(mw, mh), open: rect(ow, oh), closed_radii, open_radii, scale: k }
+}
+
+/// How tall the open island is for a tab, in design px at 100 %. `items` is how many rows the tab lists.
+pub fn open_height(tab: crate::state::Tab, items: usize) -> f32 {
+    use crate::state::Tab;
+    let bar = 44.0;
+    match tab {
+        Tab::Music => 150.0,
+        Tab::Notifications => (bar + 14.0 + 76.0 * items.clamp(1, 3) as f32).min(OPEN_SIZE.1),
+        Tab::Clipboard => (bar + 14.0 + 38.0 * items.clamp(1, 5) as f32 + 34.0).clamp(170.0, OPEN_SIZE.1),
+        Tab::Settings => OPEN_SIZE.1,
+    }
 }
 
 /// The shape for animation progress `p` between closed (0) and open (1); a peek is blended in by `peek` (0..=1) on top of closed.
