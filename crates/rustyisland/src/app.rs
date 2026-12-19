@@ -13,6 +13,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use gpui_kit::*;
+use gpui::prelude::FluentBuilder;
 use island_core::clipboard::{History, preview};
 use island_core::cover::{Cover, Rect};
 use island_core::geometry::{self, Layout, RectF};
