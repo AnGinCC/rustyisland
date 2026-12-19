@@ -17,6 +17,7 @@ It sits at the top of the screen and opens when you hover it. Three things, done
 | Size | 60 % to 160 % |
 | Opening | on hover (with a delay you set) or on click |
 | Full screen | hides while a video or game is full screen |
+| Maximized | optionally hides while a window is maximized (off by default) |
 
 ## Notifications: turn Windows' pop-ups off
 

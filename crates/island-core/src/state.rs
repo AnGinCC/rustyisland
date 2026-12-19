@@ -26,11 +26,13 @@ pub struct Timing {
     pub close_delay: f64,
     pub peek_secs: f64,
     pub hide_on_fullscreen: bool,
+    /// Also hide while a window is maximized (it covers the work area, the notch sits over its title bar).
+    pub hide_on_maximized: bool,
 }
 
 impl Default for Timing {
     fn default() -> Self {
-        Timing { open_on_hover: true, hover_delay: 0.18, close_delay: 0.35, peek_secs: 5.0, hide_on_fullscreen: true }
+        Timing { open_on_hover: true, hover_delay: 0.18, close_delay: 0.35, peek_secs: 5.0, hide_on_fullscreen: true, hide_on_maximized: false }
     }
 }
 
@@ -49,6 +51,7 @@ pub struct Island {
     mode: Mode,
     tab: Tab,
     fullscreen: bool,
+    maximized: bool,
     pinned: bool,
     pointer_inside: bool,
     hover_since: Option<f64>,
@@ -63,6 +66,7 @@ impl Island {
             mode: Mode::Closed,
             tab: Tab::Music,
             fullscreen: false,
+            maximized: false,
             pinned: false,
             pointer_inside: false,
             hover_since: None,
@@ -84,7 +88,7 @@ impl Island {
     }
 
     pub fn visible(&self) -> bool {
-        !(self.fullscreen && self.timing.hide_on_fullscreen)
+        !((self.fullscreen && self.timing.hide_on_fullscreen) || (self.maximized && self.timing.hide_on_maximized))
     }
 
     pub fn target(&self) -> Target {
@@ -159,6 +163,17 @@ impl Island {
             return;
         }
         self.fullscreen = on;
+        if !self.visible() {
+            self.close();
+        }
+    }
+
+    /// A window on the island's monitor is maximized (or no longer is). Only hides it if `hide_on_maximized` is on.
+    pub fn maximized(&mut self, on: bool) {
+        if self.maximized == on {
+            return;
+        }
+        self.maximized = on;
         if !self.visible() {
             self.close();
         }
@@ -368,6 +383,20 @@ mod tests {
         assert_eq!(i.mode(), Mode::Closed, "nothing opens or peeks while hidden");
         assert_eq!(i.next_deadline(), None);
         i.fullscreen(false);
+        assert!(i.visible());
+    }
+
+    #[test]
+    fn maximized_hides_only_when_asked_to() {
+        let mut i = island();
+        i.maximized(true);
+        assert!(i.visible(), "off by default: a maximized window leaves the island alone");
+        let mut i = Island::new(Timing { hide_on_maximized: true, ..Timing::default() });
+        i.click(0.0);
+        i.maximized(true);
+        assert!(!i.visible());
+        assert_eq!(i.mode(), Mode::Closed);
+        i.maximized(false);
         assert!(i.visible());
     }
 

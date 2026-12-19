@@ -61,6 +61,8 @@ pub struct Settings {
     pub close_delay_ms: u32,
     /// Slides away while a program is full screen (a video, a game) and comes back after.
     pub hide_on_fullscreen: bool,
+    /// Also slides away while a window is maximized. Off by default.
+    pub hide_on_maximized: bool,
     /// Windows' own toasts are shown in the island. The user must turn Windows' pop-ups off to avoid doubles.
     pub notifications: bool,
     /// How long a new notification shows in the closed island, in seconds (2 to 15).
@@ -94,6 +96,7 @@ impl Default for Settings {
             hover_delay_ms: 180,
             close_delay_ms: 350,
             hide_on_fullscreen: true,
+            hide_on_maximized: false,
             notifications: true,
             notification_seconds: 5,
             music: true,
