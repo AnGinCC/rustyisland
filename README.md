@@ -6,14 +6,14 @@ It sits at the top of the screen and opens when you hover it. Three things, done
 
 - **Notifications**: Windows toasts appear in the island instead of as pop-ups.
 - **Music**: what is playing, with play/pause, previous, next and a progress bar (any app that shows up in Windows' media controls).
-- **Clipboard**: a history of what you copied, with search and pins. Click an entry to copy it again.
+- **Clipboard**: a history of what you copied, with pins. Click an entry to copy it again.
 
 ## Look
 
 | Setting | Options |
 | --- | --- |
 | Style | Notch (flush with the top edge) or Pill (floating, with a gap to the top edge) |
-| Backdrop | HyperGlass, Mica, Mica Alt, Acrylic, Solid |
+| Backdrop | solid dark for now; HyperGlass, Mica and Acrylic are in the settings file but not drawn yet |
 | Size | 60 % to 160 % |
 | Opening | on hover (with a delay you set) or on click |
 | Full screen | hides while a video or game is full screen |
@@ -47,3 +47,8 @@ cargo build --release -p rustyisland   # Windows 10/11, needs the MSVC build too
 history, notification feed); `crates/rustyisland` is the Windows program.
 
 MIT licensed.
+
+## Status
+
+0.1.0 is experimental: it builds and its logic is tested, but it has had little time on real PCs. Not done yet: the
+backdrops, clipboard search, a settings window (edit `settings.toml`), several monitors.
