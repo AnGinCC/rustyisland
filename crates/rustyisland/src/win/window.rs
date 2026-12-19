@@ -44,7 +44,8 @@ pub fn cursor() -> Option<(i32, i32)> {
 }
 
 use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, HRGN, RGN_AND, RGN_OR};
-use windows::Win32::UI::WindowsAndMessaging::{SWP_NOZORDER, SetForegroundWindow, SetWindowRgn};
+use windows::Win32::Graphics::Gdi::SetWindowRgn;
+use windows::Win32::UI::WindowsAndMessaging::{SWP_NOZORDER, SetForegroundWindow};
 
 /// Clips the window to the island's shape: whatever the window holds outside it (transparent margin, a backdrop that would
 /// otherwise fill the whole window, a stray white frame) is simply not there. Physical px, window coordinates.

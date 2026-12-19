@@ -52,11 +52,11 @@ pub fn listen(tx: Tx) {
         let (Ok(settings), Ok(quit)) = (settings, quit) else { return };
         std::thread::spawn(move || {
             loop {
-                let s = unsafe { WaitForSingleObject(HANDLE(settings as *mut _), 250) };
+                let s = WaitForSingleObject(HANDLE(settings as *mut _), 250);
                 if s == WAIT_OBJECT_0 && tx.send(Event::OpenSettings).is_err() {
                     return;
                 }
-                let q = unsafe { WaitForSingleObject(HANDLE(quit as *mut _), 0) };
+                let q = WaitForSingleObject(HANDLE(quit as *mut _), 0);
                 if q == WAIT_OBJECT_0 {
                     let _ = tx.send(Event::Quit);
                     return;
