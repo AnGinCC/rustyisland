@@ -1,0 +1,29 @@
+# Tag vX.Y.Z -> a release with rustyisland-X.Y.Z-x64.zip (the file rustyfiles' addons.json points at).
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --workspace
+      - run: cargo build --release -p rustyisland
+      - name: Package
+        shell: pwsh
+        run: |
+          $v = "${{ github.ref_name }}".TrimStart("v")
+          $zip = "rustyisland-$v-x64.zip"
+          Compress-Archive -Path target/release/rustyisland.exe, LICENSE -DestinationPath $zip
+          $h = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          $size = (Get-Item $zip).Length
+          "zip=$zip`nsha256=$h`nsize=$size" | Tee-Object -FilePath release-info.txt
+          "## addons.json entry`nsha256: $h`nsize: $size" >> $env:GITHUB_STEP_SUMMARY
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            rustyisland-*-x64.zip
+            release-info.txt
