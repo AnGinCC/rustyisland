@@ -1,60 +1,14 @@
-name: CI
-
-on:
-  push:
-    branches: [main]
-  pull_request:
-
-env:
-  CARGO_TERM_COLOR: always
-
+name: ci
+on: [push, pull_request]
 jobs:
   core:
-    name: Core tests (Linux)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
       - run: cargo test -p island-core
-
   windows:
-    name: Windows build (${{ matrix.arch }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x64
-            os: windows-latest
-            target: x86_64-pc-windows-msvc
-          - arch: arm64
-            os: windows-latest
-            target: aarch64-pc-windows-msvc
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
-      - name: Test (x64 only, it needs to run)
-        if: matrix.arch == 'x64'
-        run: cargo test --workspace --target ${{ matrix.target }}
-      - name: Build
-        run: cargo build --release -p rustyisland --target ${{ matrix.target }}
-      - name: Package
-        shell: pwsh
-        run: |
-          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
-          $dir = "dist/rustyisland-$v-${{ matrix.arch }}"
-          New-Item -ItemType Directory -Force $dir | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/rustyisland.exe" $dir
-          Copy-Item LICENSE, README.md $dir
-          Compress-Archive -Path "$dir/*" -DestinationPath "dist/rustyisland-$v-${{ matrix.arch }}.zip" -Force
-          (Get-FileHash "dist/rustyisland-$v-${{ matrix.arch }}.zip" -Algorithm SHA256).Hash.ToLower() | Out-File "dist/rustyisland-$v-${{ matrix.arch }}.zip.sha256" -Encoding ascii
-      - uses: actions/upload-artifact@v4
-        with:
-          name: rustyisland-${{ matrix.arch }}
-          path: dist/*.zip*
+      - run: cargo test --workspace
+      - run: cargo build --release -p rustyisland

@@ -4,6 +4,7 @@
 //! full screen), asks `Island::target` what the shape should be, and draws it.
 
 pub mod clipboard;
+pub mod cover;
 pub mod geometry;
 pub mod media;
 pub mod motion;
