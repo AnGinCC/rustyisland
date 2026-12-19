@@ -14,3 +14,7 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[patch.crates-io]
+# the owner's fork of GPUI's Windows layer (draws frames only when wanted), the same one rustyfiles and rustyeq use
+gpui-pre-windows = { git = "https://github.com/gelenmedya/gpui-pre-windows", rev = "3386e2b5a2c5a85763387885d1ac9756989dc672" }
