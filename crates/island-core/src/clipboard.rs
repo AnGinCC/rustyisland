@@ -1,0 +1,255 @@
+//! The clipboard history: what was copied, newest first, with pins. Text only for now. Pure and tested; the app crate listens to
+//! Windows and calls [`History::push`].
+//!
+//! Privacy rules live here so they cannot be forgotten by the caller: nothing blank, nothing huge, and the history is
+//! memory-only unless the user turned persistence on.
+
+use serde::{Deserialize, Serialize};
+
+/// Anything longer is not "a clip" (a whole file pasted into an editor) and is not kept.
+pub const MAX_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    pub id: u64,
+    pub text: String,
+    /// Unix seconds of the last time it was copied.
+    pub at: u64,
+    pub pinned: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct History {
+    entries: Vec<Entry>,
+    next_id: u64,
+}
+
+impl History {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Adds a copy. Returns whether the history changed. Copying the same text again moves it to the front (keeping its pin);
+    /// beyond `max` entries the oldest unpinned ones go.
+    pub fn push(&mut self, text: &str, at: u64, max: usize) -> bool {
+        if text.trim().is_empty() || text.len() > MAX_BYTES {
+            return false;
+        }
+        if let Some(i) = self.entries.iter().position(|e| e.text == text) {
+            let mut e = self.entries.remove(i);
+            e.at = at;
+            let unchanged = i == 0;
+            self.entries.insert(0, e);
+            return !unchanged;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.entries.insert(0, Entry { id, text: text.to_string(), at, pinned: false });
+        self.trim(max);
+        true
+    }
+
+    /// Drops the oldest unpinned entries until at most `max` remain (pinned ones never go, so a history of only pins can exceed it).
+    pub fn trim(&mut self, max: usize) {
+        while self.entries.len() > max {
+            match self.entries.iter().rposition(|e| !e.pinned) {
+                Some(i) => {
+                    self.entries.remove(i);
+                }
+                None => break,
+            }
+        }
+    }
+
+    pub fn toggle_pin(&mut self, id: u64) -> bool {
+        match self.entries.iter_mut().find(|e| e.id == id) {
+            Some(e) => {
+                e.pinned = !e.pinned;
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn remove(&mut self, id: u64) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|e| e.id != id);
+        self.entries.len() != before
+    }
+
+    pub fn clear_unpinned(&mut self) {
+        self.entries.retain(|e| e.pinned);
+    }
+
+    pub fn get(&self, id: u64) -> Option<&Entry> {
+        self.entries.iter().find(|e| e.id == id)
+    }
+
+    /// The entries to list: pinned first (in their order), then the rest newest first; filtered by `query` (case-insensitive,
+    /// every word must appear).
+    pub fn view(&self, query: &str) -> Vec<&Entry> {
+        let words: Vec<String> = query.split_whitespace().map(|w| w.to_lowercase()).collect();
+        let hit = |e: &&Entry| {
+            if words.is_empty() {
+                return true;
+            }
+            let t = e.text.to_lowercase();
+            words.iter().all(|w| t.contains(w))
+        };
+        let mut out: Vec<&Entry> = self.entries.iter().filter(|e| e.pinned).filter(hit).collect();
+        out.extend(self.entries.iter().filter(|e| !e.pinned).filter(hit));
+        out
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    /// A file that cannot be read gives an empty history (and the caller logs it): never a crash at start-up.
+    pub fn from_json(text: &str, max: usize) -> History {
+        let mut h: History = serde_json::from_str(text).unwrap_or_default();
+        h.next_id = h.entries.iter().map(|e| e.id + 1).max().unwrap_or(0).max(h.next_id);
+        h.entries.retain(|e| !e.text.trim().is_empty() && e.text.len() <= MAX_BYTES);
+        h.trim(max);
+        h
+    }
+}
+
+/// One line for a list row: whitespace folded, cut at `max_chars` characters with an ellipsis.
+pub fn preview(text: &str, max_chars: usize) -> String {
+    let folded: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if folded.chars().count() <= max_chars {
+        return folded;
+    }
+    let cut: String = folded.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{}…", cut.trim_end())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn newest_first_and_blank_is_refused() {
+        let mut h = History::new();
+        assert!(h.push("one", 1, 10));
+        assert!(h.push("two", 2, 10));
+        assert!(!h.push("   \n\t", 3, 10));
+        assert!(!h.push("", 3, 10));
+        let texts: Vec<&str> = h.entries().iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(texts, ["two", "one"]);
+    }
+
+    #[test]
+    fn huge_text_is_not_kept() {
+        let mut h = History::new();
+        assert!(!h.push(&"x".repeat(MAX_BYTES + 1), 1, 10));
+        assert!(h.push(&"x".repeat(MAX_BYTES), 1, 10));
+    }
+
+    #[test]
+    fn copying_again_moves_to_front_and_keeps_the_pin() {
+        let mut h = History::new();
+        h.push("a", 1, 10);
+        h.push("b", 2, 10);
+        let a = h.entries()[1].id;
+        h.toggle_pin(a);
+        assert!(h.push("a", 3, 10));
+        assert_eq!(h.entries()[0].text, "a");
+        assert!(h.entries()[0].pinned);
+        assert_eq!(h.entries()[0].at, 3);
+        assert_eq!(h.len(), 2);
+    }
+
+    #[test]
+    fn copying_the_front_entry_again_reports_no_change() {
+        let mut h = History::new();
+        h.push("a", 1, 10);
+        assert!(!h.push("a", 2, 10));
+    }
+
+    #[test]
+    fn cap_drops_the_oldest_unpinned_never_a_pin() {
+        let mut h = History::new();
+        h.push("keep", 0, 3);
+        let id = h.entries()[0].id;
+        h.toggle_pin(id);
+        for (i, t) in ["a", "b", "c", "d"].iter().enumerate() {
+            h.push(t, i as u64 + 1, 3);
+        }
+        assert_eq!(h.len(), 3);
+        assert!(h.entries().iter().any(|e| e.text == "keep"));
+        assert!(h.entries().iter().all(|e| e.text != "a" && e.text != "b"));
+    }
+
+    #[test]
+    fn view_lists_pins_first_and_filters_by_every_word() {
+        let mut h = History::new();
+        h.push("Hello World", 1, 10);
+        h.push("hello there", 2, 10);
+        h.push("other", 3, 10);
+        let id = h.entries().iter().find(|e| e.text == "Hello World").unwrap().id;
+        h.toggle_pin(id);
+        let all: Vec<&str> = h.view("").iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(all, ["Hello World", "other", "hello there"]);
+        let q: Vec<&str> = h.view("HELLO wor").iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(q, ["Hello World"]);
+    }
+
+    #[test]
+    fn clear_keeps_pins_and_remove_by_id() {
+        let mut h = History::new();
+        h.push("a", 1, 10);
+        h.push("b", 2, 10);
+        let b = h.entries()[0].id;
+        h.toggle_pin(b);
+        h.clear_unpinned();
+        assert_eq!(h.len(), 1);
+        assert!(h.remove(b));
+        assert!(!h.remove(b));
+        assert!(h.is_empty());
+    }
+
+    #[test]
+    fn ids_are_not_reused_after_a_restart() {
+        let mut h = History::new();
+        h.push("a", 1, 10);
+        h.push("b", 2, 10);
+        let mut again = History::from_json(&h.to_json(), 10);
+        again.push("c", 3, 10);
+        let ids: std::collections::HashSet<u64> = again.entries().iter().map(|e| e.id).collect();
+        assert_eq!(ids.len(), 3);
+    }
+
+    #[test]
+    fn a_broken_file_is_an_empty_history() {
+        assert!(History::from_json("{ not json", 10).is_empty());
+        assert!(History::from_json("", 10).is_empty());
+    }
+
+    #[test]
+    fn loading_applies_the_current_cap_and_drops_junk() {
+        let json = r#"{"entries":[{"id":0,"text":"x","at":1,"pinned":false},{"id":1,"text":"  ","at":1,"pinned":false},{"id":2,"text":"y","at":1,"pinned":false}],"next_id":3}"#;
+        let h = History::from_json(json, 1);
+        assert_eq!(h.len(), 1);
+    }
+
+    #[test]
+    fn preview_folds_whitespace_and_cuts_on_characters() {
+        assert_eq!(preview("a\n  b\t c", 20), "a b c");
+        assert_eq!(preview("héllo wörld, long text", 8), "héllo w…");
+        assert_eq!(preview("short", 8), "short");
+    }
+}

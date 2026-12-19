@@ -1,0 +1,150 @@
+//! The notification feed shown in the island: Windows toasts, newest first. Pure; the app crate reads Windows'
+//! notification listener and calls [`Feed::push`].
+
+use std::collections::VecDeque;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notif {
+    /// Windows' notification id (stable for one toast; an update of the same toast reuses it).
+    pub id: u32,
+    pub app: String,
+    pub title: String,
+    pub body: String,
+    /// Unix seconds.
+    pub at: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Feed {
+    items: VecDeque<Notif>,
+    max: usize,
+}
+
+impl Feed {
+    pub fn new(max: usize) -> Self {
+        Feed { items: VecDeque::new(), max: max.max(1) }
+    }
+
+    pub fn items(&self) -> impl Iterator<Item = &Notif> {
+        self.items.iter()
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn latest(&self) -> Option<&Notif> {
+        self.items.front()
+    }
+
+    /// Adds a toast. Returns true when it is NEW (the island should peek); a toast whose id is already listed is updated in place
+    /// and moved to the front without counting as new (a progress toast that rewrites itself must not make the island flash).
+    pub fn push(&mut self, n: Notif) -> bool {
+        if n.title.trim().is_empty() && n.body.trim().is_empty() {
+            return false;
+        }
+        if let Some(i) = self.items.iter().position(|x| x.id == n.id) {
+            self.items.remove(i);
+            self.items.push_front(n);
+            return false;
+        }
+        self.items.push_front(n);
+        while self.items.len() > self.max {
+            self.items.pop_back();
+        }
+        true
+    }
+
+    /// Windows removed the toast (the user dismissed it in the Action Center, or the app took it back).
+    pub fn remove(&mut self, id: u32) -> bool {
+        let before = self.items.len();
+        self.items.retain(|x| x.id != id);
+        self.items.len() != before
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+}
+
+/// "now", "3 min", "2 h", "yesterday", "5 d": how long ago, for a row's right edge.
+pub fn ago(now: u64, at: u64) -> String {
+    let s = now.saturating_sub(at);
+    match s {
+        0..=44 => "now".into(),
+        45..=3599 => format!("{} min", (s + 30) / 60),
+        3600..=86_399 => format!("{} h", s / 3600),
+        86_400..=172_799 => "yesterday".into(),
+        _ => format!("{} d", s / 86_400),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn n(id: u32, title: &str) -> Notif {
+        Notif { id, app: "App".into(), title: title.into(), body: String::new(), at: 0 }
+    }
+
+    #[test]
+    fn newest_first_and_new_ones_are_reported() {
+        let mut f = Feed::new(10);
+        assert!(f.push(n(1, "a")));
+        assert!(f.push(n(2, "b")));
+        assert_eq!(f.latest().unwrap().id, 2);
+        assert_eq!(f.len(), 2);
+    }
+
+    #[test]
+    fn an_updated_toast_is_not_new() {
+        let mut f = Feed::new(10);
+        f.push(n(1, "downloading 10%"));
+        f.push(n(2, "other"));
+        assert!(!f.push(n(1, "downloading 60%")));
+        assert_eq!(f.len(), 2);
+        assert_eq!(f.latest().unwrap().title, "downloading 60%");
+    }
+
+    #[test]
+    fn empty_toasts_are_ignored() {
+        let mut f = Feed::new(10);
+        assert!(!f.push(n(1, "  ")));
+        assert!(f.is_empty());
+    }
+
+    #[test]
+    fn the_feed_is_capped_oldest_out() {
+        let mut f = Feed::new(3);
+        for i in 0..5 {
+            f.push(n(i, "x"));
+        }
+        let ids: Vec<u32> = f.items().map(|x| x.id).collect();
+        assert_eq!(ids, [4, 3, 2]);
+    }
+
+    #[test]
+    fn remove_and_clear() {
+        let mut f = Feed::new(10);
+        f.push(n(1, "a"));
+        f.push(n(2, "b"));
+        assert!(f.remove(1));
+        assert!(!f.remove(1));
+        f.clear();
+        assert!(f.is_empty());
+    }
+
+    #[test]
+    fn ago_reads_naturally() {
+        assert_eq!(ago(100, 100), "now");
+        assert_eq!(ago(200, 100), "2 min");
+        assert_eq!(ago(100 + 7200, 100), "2 h");
+        assert_eq!(ago(100 + 90_000, 100), "yesterday");
+        assert_eq!(ago(100 + 5 * 86_400, 100), "5 d");
+        assert_eq!(ago(5, 100), "now");
+    }
+}
