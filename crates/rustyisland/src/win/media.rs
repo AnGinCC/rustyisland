@@ -44,6 +44,12 @@ pub enum Cmd {
     Volume(f32),
 }
 
+/// 100 ns units since 1601-01-01, the scale Windows' media timeline uses.
+fn now_ticks() -> i64 {
+    let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() / 100).unwrap_or(0) as i64;
+    unix + 116_444_736_000_000_000
+}
+
 fn find(mgr: &Manager, app: &str) -> Option<Session> {
     mgr.GetSessions().ok()?.into_iter().find(|s| s.SourceAppUserModelId().map(|a| a.to_string()).as_deref() == Ok(app))
 }
@@ -90,8 +96,20 @@ fn read(mgr: &Manager, clock: &Instant, cache: &mut Cache) -> Vec<Row> {
         if let Ok(t) = s.GetTimelineProperties() {
             // TimeSpan is in 100 ns ticks
             let secs = |d: windows::Foundation::TimeSpan| d.Duration as f64 / 10_000_000.0;
-            position = t.Position().map(secs).unwrap_or(0.0);
-            duration = t.EndTime().map(secs).unwrap_or(0.0) - t.StartTime().map(secs).unwrap_or(0.0);
+            let start = t.StartTime().map(secs).unwrap_or(0.0);
+            position = t.Position().map(secs).unwrap_or(0.0) - start;
+            duration = t.EndTime().map(secs).unwrap_or(0.0) - start;
+            // the position is as old as the player's last report: bring it up to now while it plays
+            if playing {
+                let updated = t.LastUpdatedTime().map(|d| d.UniversalTime).unwrap_or(0);
+                if updated > 0 {
+                    position += ((now_ticks() - updated).max(0) as f64 / 10_000_000.0).min(600.0);
+                }
+            }
+            if duration > 0.0 {
+                position = position.min(duration);
+            }
+            position = position.max(0.0);
         }
         let now = clock.elapsed().as_secs_f64();
         let entry = cache.seen.entry(app.clone()).or_insert((playing, now));

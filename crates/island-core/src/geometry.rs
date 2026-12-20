@@ -55,7 +55,7 @@ impl RectF {
 /// Design sizes at 100 %.
 pub const CLOSED_NOTCH: (f32, f32) = (196.0, 34.0);
 pub const CLOSED_PILL: (f32, f32) = (176.0, 34.0);
-pub const OPEN_SIZE: (f32, f32) = (380.0, 300.0);
+pub const OPEN_SIZE: (f32, f32) = (520.0, 330.0);
 /// The closed island while a song plays: the cover, the title, and a menu: a bar a little wider than the closed one.
 pub const MINI_SIZE: (f32, f32) = (250.0, 32.0);
 /// Peek: the closed island widened a little to show a new notification's title.
@@ -111,7 +111,7 @@ pub fn open_height(tab: crate::state::Tab, items: usize) -> f32 {
     use crate::state::Tab;
     let bar = 44.0;
     match tab {
-        Tab::Music => 150.0,
+        Tab::Music => 212.0,
         Tab::Notifications => (bar + 14.0 + 76.0 * items.clamp(1, 3) as f32).min(OPEN_SIZE.1),
         Tab::Clipboard => (bar + 14.0 + 38.0 * items.clamp(1, 5) as f32 + 34.0).clamp(170.0, OPEN_SIZE.1),
         Tab::Settings => OPEN_SIZE.1,
@@ -133,6 +133,18 @@ pub fn radii(l: &Layout, p: f32, r: RectF) -> (f32, f32) {
     (top.min(cap), bottom.min(cap))
 }
 
+/// What the glass engine is given for a shape whose corners are `(top, bottom)`: ONE radius and a rectangle. A notch is square at the
+/// top, which one radius cannot say, so the rectangle is extended upwards by the radius, above the window, where the window cuts it off:
+/// what shows is a square top and round bottom corners. A pill (both radii the same) is given as it is.
+pub fn glass_shape(r: RectF, radii: (f32, f32)) -> (RectF, f32) {
+    let (top, bottom) = radii;
+    if top < 0.5 && bottom > 0.5 {
+        (RectF::new(r.x, r.y - bottom, r.w, r.h + bottom), bottom)
+    } else {
+        (r, bottom.max(top))
+    }
+}
+
 /// Whether a pointer at window position (x, y) is over the island's shape (the closed one while closed: a click beside it goes
 /// to whatever lies below the window).
 pub fn hit(shape: RectF, x: f32, y: f32) -> bool {
@@ -150,6 +162,16 @@ mod tests {
     use super::*;
 
     const MON: RectF = RectF::new(0.0, 0.0, 1920.0, 1080.0);
+
+    #[test]
+    fn a_notch_is_given_to_the_glass_taller_than_it_is_so_the_window_cuts_its_top_square() {
+        let r = RectF::new(100.0, 0.0, 200.0, 40.0);
+        let (g, radius) = glass_shape(r, (0.0, 17.0));
+        assert_eq!(radius, 17.0);
+        assert_eq!(g.y, -17.0);
+        assert_eq!(g.bottom(), r.bottom());
+        assert_eq!(glass_shape(r, (20.0, 20.0)), (r, 20.0));
+    }
 
     #[test]
     fn notch_is_flush_with_the_top_edge() {

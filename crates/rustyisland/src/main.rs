@@ -3,6 +3,8 @@
 #[cfg(windows)]
 mod app;
 #[cfg(windows)]
+mod glass;
+#[cfg(windows)]
 mod win;
 
 #[cfg(windows)]

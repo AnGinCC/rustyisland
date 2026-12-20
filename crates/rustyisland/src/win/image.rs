@@ -45,8 +45,11 @@ pub fn decode(bytes: &[u8], max: u32) -> Option<Arc<Raw>> {
     Some(Arc::new(to_raw(img)))
 }
 
-/// A tiny version of a picture: drawn large, it is a soft blur (the song's background).
+/// A soft copy of a picture, to be drawn large behind the player: small, then blurred hard, so that stretched over the panel it is a
+/// smooth wash of the cover's colours and not blocks.
 pub fn tiny(bytes: &[u8]) -> Option<Arc<Raw>> {
     let img = image::load_from_memory(bytes).ok()?;
-    Some(Arc::new(to_raw(img.thumbnail(10, 10))))
+    let small = img.thumbnail(64, 64).to_rgba8();
+    let blurred = image::imageops::blur(&small, 5.0);
+    Some(Arc::new(to_raw(image::DynamicImage::ImageRgba8(blurred))))
 }
