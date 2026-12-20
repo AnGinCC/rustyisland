@@ -92,9 +92,19 @@ impl Island {
         self.pinned
     }
 
+    /// Hidden specifically by a full-screen program (the user's switch).
+    pub fn hidden_by_fullscreen(&self) -> bool {
+        self.fullscreen && self.timing.hide_on_fullscreen
+    }
+
+    /// Hidden solely by a maximized window (and not by a full-screen program).
+    pub fn hidden_by_maximized(&self) -> bool {
+        !self.hidden_by_fullscreen() && self.maximized && self.timing.hide_on_maximized
+    }
+
     /// Hidden by a full-screen program or a maximized window (the user's switches), whatever the pointer is doing.
     pub fn hidden(&self) -> bool {
-        (self.fullscreen && self.timing.hide_on_fullscreen) || (self.maximized && self.timing.hide_on_maximized)
+        self.hidden_by_fullscreen() || (self.maximized && self.timing.hide_on_maximized)
     }
 
     /// The pointer is on the wake strip (or opened panel) while hidden.
@@ -472,6 +482,30 @@ mod tests {
         let mut i = Island::new(Timing { hide_on_fullscreen: false, ..Timing::default() });
         i.fullscreen(true);
         assert!(i.visible());
+    }
+
+    #[test]
+    fn hidden_by_distinguishes_fullscreen_and_maximized() {
+        for hide_fs in [false, true] {
+            for hide_max in [false, true] {
+                for fs in [false, true] {
+                    for max in [false, true] {
+                        let mut i = Island::new(Timing {
+                            hide_on_fullscreen: hide_fs,
+                            hide_on_maximized: hide_max,
+                            ..Timing::default()
+                        });
+                        i.fullscreen(fs);
+                        i.maximized(max);
+                        let exp_fs = fs && hide_fs;
+                        let exp_max = !exp_fs && max && hide_max;
+                        assert_eq!(i.hidden_by_fullscreen(), exp_fs);
+                        assert_eq!(i.hidden_by_maximized(), exp_max);
+                        assert_eq!(i.hidden(), exp_fs || (max && hide_max));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

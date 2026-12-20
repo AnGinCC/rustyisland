@@ -70,7 +70,7 @@ pub struct Settings {
     pub music: bool,
     /// When a player starts (a video in the browser, say), the others that were playing are paused.
     pub music_pause_others: bool,
-    /// Briefly shows the mini bar when the song changes, even while paused.
+    /// Briefly shows the mini player when the song changes while paused or hidden by a maximized window (never over full screen).
     pub mini_on_change: bool,
     /// Which players the music tab may show: everything, only the listed ones, or everything but the listed ones.
     pub music_filter: FilterMode,

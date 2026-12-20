@@ -50,10 +50,10 @@ MIT licensed.
 
 ## Status
 
-0.3.1 is experimental: it builds in CI and its logic is unit-tested, but it has not been tested on a live Windows desktop
+0.3.2 is experimental: it builds in CI and its logic is unit-tested, but it has not been tested on a live Windows desktop
 in this release.
 
-New in 0.3.x (0.3.1 fixes artist/clock alpha when a track has no blurred cover and multi-monitor top-edge switching):
+New in 0.3.x (0.3.2 moves Notch/Pill buttons between Size and Quit, replaces the Style toggle with "Mini player on new song", and lets track-change mini flashes reveal smoothly over maximized windows; 0.3.1 fixed artist/clock alpha when a track has no blurred cover and multi-monitor top-edge switching):
 - Fixed the opaque white background across all themes by opening the overlay window directly without `gpui_component`'s `Root` wrapper.
 - Subclassed the overlay window to be truly frameless (`WM_NCCALCSIZE`), removed DWM border/rounding/shadow artifacts, applied exact rounded region clipping with `client_origin_in_window` offset, and added explicit corner radii on all images/veils.
 - Drove `HyperGlass`, `Acrylic`, `Mica`, and `Mica Alt` through `rf-glass` with distinct optical looks and light/dark theme support (`Solid` detaches glass).

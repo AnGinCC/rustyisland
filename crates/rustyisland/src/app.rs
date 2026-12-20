@@ -316,6 +316,7 @@ struct IslandView {
     /// Briefly show the mini bar when the song changes.
     mini_flash: f64,
     last_sig: Option<(String, String, String)>,
+    media_seen: bool,
     /// Measured boxes for marquee scrolling texts.
     mq_boxes: RefCell<HashMap<String, Rc<Cell<Bounds<Pixels>>>>>,
 }
@@ -469,6 +470,7 @@ impl IslandView {
             seek_hover: None,
             mini_flash: 0.0,
             last_sig: None,
+            media_seen: false,
             mq_boxes: RefCell::new(HashMap::new()),
             settings,
         };
@@ -513,7 +515,7 @@ impl IslandView {
         }
 
         // Only raise if another visible window is actually above us.
-        if now - self.last_top_check > 1.0 && self.island.visible() {
+        if now - self.last_top_check > 1.0 && (self.island.visible() || self.mini_flash_reveal(now)) {
             self.last_top_check = now;
             if let Some(h) = self.hwnd {
                 win::window::keep_on_top(h);
@@ -539,7 +541,7 @@ impl IslandView {
 
         let l_hit = self.hit_layout(now);
         let shape_screen = Self::on_screen(&l_hit, geometry::shape(&l_hit, self.open.value(now) as f32, self.peek.value(now) as f32));
-        let hidden_now = self.island.hidden() && !self.island.revealed();
+        let hidden_now = self.island.hidden() && !self.island.revealed() && !self.mini_flash_reveal(now);
         let inside = geometry::hit_hover(&l_hit, shape_screen, self.island.mode() == Mode::Open, hidden_now, px_, py_);
 
         let mode_before = self.island.mode();
@@ -656,6 +658,10 @@ impl IslandView {
                     let before = self.island.visible();
                     self.island.fullscreen(cover == Cover::FullScreen);
                     self.island.maximized(cover == Cover::Maximized);
+                    if self.island.hidden_by_fullscreen() {
+                        self.mini_flash = 0.0;
+                        self.mini = Anim::new(0.0, Spring::SNAP);
+                    }
                     if !before && self.island.visible() {
                         if let Some(h) = self.hwnd {
                             win::window::force_topmost(h);
@@ -672,14 +678,22 @@ impl IslandView {
                     self.rows = rows;
                     self.row_at = Instant::now();
                     self.prune_imgs();
-                    // Flash mini bar briefly on song change, even while paused.
+                    // Flash mini player briefly on song change (when paused or hidden by a maximized window; never over full screen).
                     let sig = self.current_row().map(|r| (r.app.clone(), r.title.clone(), r.artist.clone()));
                     if sig != self.last_sig {
-                        if self.last_sig.is_some() && sig.is_some() && self.settings.mini_on_change {
+                        if self.media_seen && sig.is_some() && self.settings.mini_on_change && !self.island.hidden_by_fullscreen() {
                             self.mini_flash = now + 6.0;
+                            if self.island.hidden_by_maximized() {
+                                if let Some(h) = self.hwnd {
+                                    win::window::force_topmost(h);
+                                }
+                            }
+                        } else if sig.is_none() {
+                            self.mini_flash = 0.0;
                         }
                         self.last_sig = sig;
                     }
+                    self.media_seen = true;
                     let sessions = self.sessions();
                     let stop = self.autopause.update(&sessions, self.settings.music_pause_others);
                     if !stop.is_empty() {
@@ -783,8 +797,18 @@ impl IslandView {
         self.rows.iter().find(|r| r.app == app)
     }
 
+    fn mini_flash_reveal(&self, now: f64) -> bool {
+        self.settings.mini_on_change
+            && now < self.mini_flash
+            && self.current_row().is_some()
+            && self.island.hidden_by_maximized()
+    }
+
     fn mini_active(&self, now: f64) -> bool {
         let Some(r) = self.current_row() else { return false };
+        if self.island.hidden() {
+            return self.mini_flash_reveal(now);
+        }
         r.playing || (self.settings.mini_on_change && now < self.mini_flash)
     }
 
@@ -821,7 +845,9 @@ impl IslandView {
             // While hidden, closed/mini collapse to the thin top wake strip so reveal and hide animate smoothly out of y = 0.
             let w = geometry::wake_zone(&l);
             l.closed = RectF::new(w.x - l.window.x, w.y - l.window.y, w.w, w.h);
-            l.mini = l.closed;
+            if !self.island.hidden_by_maximized() {
+                l.mini = l.closed;
+            }
         }
         l.closed = RectF::lerp(l.closed, l.mini, self.mini.value(now) as f32);
         let h = (self.oh.value(now) as f32).clamp(32.0, l.open.h);
@@ -903,6 +929,9 @@ impl IslandView {
         }
         if s.close_with_rustyfiles != before.close_with_rustyfiles {
             self.owner = Self::owner_for(self.owner_pid, &s);
+        }
+        if !s.mini_on_change && before.mini_on_change {
+            self.mini_flash = 0.0;
         }
         if s.clipboard_persist && !before.clipboard_persist {
             self.save_history();
@@ -1575,6 +1604,7 @@ impl IslandView {
         let p = self.pal;
         div()
             .id(id)
+            .flex_none()
             .px(px(8.0 * k))
             .py(px(3.0 * k))
             .rounded_lg()
@@ -1804,7 +1834,7 @@ impl IslandView {
                     .border_color(rgba(p.toggle_border))
                     .bg(rgba(if on { 0xffa31aff } else { 0x00000000 })),
             )
-            .child(div().truncate().text_size(px(11.5 * k)).text_color(rgb(p.text)).child(label))
+            .child(div().flex_1().min_w(px(0.0)).truncate().text_size(px(11.5 * k)).text_color(rgb(p.text)).child(label))
             .on_click(cx.listener(move |this, _, window, cx| this.edit(window, cx, f)))
     }
 
@@ -1814,6 +1844,7 @@ impl IslandView {
         let s = &self.settings;
         let left = div()
             .flex_1()
+            .min_w(px(0.0))
             .flex()
             .flex_col()
             .child(self.toggle("t-hover", "Open on hover", s.open_on_hover, cx, |s| s.open_on_hover = !s.open_on_hover))
@@ -1824,15 +1855,14 @@ impl IslandView {
             .child(self.toggle("t-notif", "Notifications", s.notifications, cx, |s| s.notifications = !s.notifications));
         let right = div()
             .flex_1()
+            .min_w(px(0.0))
             .flex()
             .flex_col()
             .child(self.toggle("t-clip", "Clipboard", s.clipboard, cx, |s| s.clipboard = !s.clipboard))
             .child(self.toggle("t-keep", "Keep clipboard history", s.clipboard_persist, cx, |s| s.clipboard_persist = !s.clipboard_persist))
             .child(self.toggle("t-start", "Start with Windows", s.start_with_windows, cx, |s| s.start_with_windows = !s.start_with_windows))
             .child(self.toggle("t-close-rf", "Close with rustyfiles", s.close_with_rustyfiles, cx, |s| s.close_with_rustyfiles = !s.close_with_rustyfiles))
-            .child(self.toggle("t-style", if s.style == Style::Notch { "Style: Notch" } else { "Style: Pill" }, true, cx, |s| {
-                s.style = if s.style == Style::Notch { Style::Pill } else { Style::Notch }
-            }))
+            .child(self.toggle("t-minichange", "Mini player on new song", s.mini_on_change, cx, |s| s.mini_on_change = !s.mini_on_change))
             .child(self.toggle("t-monitor", if s.monitor == Monitor::Primary { "Monitor: main" } else { "Monitor: follows pointer" }, true, cx, |s| {
                 s.monitor = if s.monitor == Monitor::Primary { Monitor::FollowPointer } else { Monitor::Primary }
             }));
@@ -1860,16 +1890,26 @@ impl IslandView {
                     .flex_row()
                     .items_center()
                     .justify_between()
+                    .gap(px(6.0 * k))
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(5.0 * k))
+                            .gap(px(4.0 * k))
                             .child(div().text_size(px(11.0 * k)).text_color(rgb(p.dim)).child("Size"))
                             .child(self.chip("smaller", "−", false, cx, |t, w, cx| t.edit(w, cx, |s| s.size_percent = s.size_percent.saturating_sub(10))))
                             .child(div().text_size(px(11.0 * k)).text_color(rgb(p.text)).child(format!("{} %", s.size_percent)))
                             .child(self.chip("bigger", "+", false, cx, |t, w, cx| t.edit(w, cx, |s| s.size_percent += 10))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0 * k))
+                            .child(self.chip("style-notch", "Notch", s.style == Style::Notch, cx, |t, w, cx| t.edit(w, cx, |s| s.style = Style::Notch)))
+                            .child(self.chip("style-pill", "Pill", s.style == Style::Pill, cx, |t, w, cx| t.edit(w, cx, |s| s.style = Style::Pill))),
                     )
                     .child(self.chip("quit", "Quit rustyisland", false, cx, |_, _, cx| cx.quit())),
             )
@@ -1913,8 +1953,10 @@ impl Render for IslandView {
 
         let p = self.open.value(now) as f32;
         let peek_v = self.peek.value(now) as f32;
+        let mini_v = self.mini.value(now) as f32;
+        let flash_shown = self.mini_flash_reveal(now) || (self.island.hidden_by_maximized() && mini_v > 0.005);
         // Stay rendered until closing animation finishes so hiding retracts smoothly into the top edge.
-        let shown_now = self.island.visible() || p > 0.005 || peek_v > 0.005;
+        let shown_now = self.island.visible() || p > 0.005 || peek_v > 0.005 || flash_shown;
         if !shown_now {
             if let Some(h) = self.hwnd {
                 if self.region[0] != -1 {
@@ -1983,6 +2025,7 @@ impl Render for IslandView {
             .text_size(px(12.5 * k))
             .on_click(cx.listener(|this, _, _, cx| {
                 let now = this.now();
+                this.island.pointer(now, true);
                 this.island.click(now);
                 cx.notify();
             }));
@@ -2012,8 +2055,9 @@ impl Render for IslandView {
                 let n = n.clone();
                 shape = shape.child(div().size_full().p(px(5.0 * k)).child(self.notif_card(window, &n, true, cx)));
             }
-        } else if self.mini.value(now) > 0.5 && !self.island.hidden() {
-            shape = shape.child(self.mini_content(window, true));
+        } else if mini_v > 0.5 && (!self.island.hidden() || self.island.hidden_by_maximized()) {
+            let mini_alpha = ((mini_v - 0.45) / 0.45).clamp(0.0, 1.0);
+            shape = shape.child(div().size_full().opacity(mini_alpha).child(self.mini_content(window, true)));
         }
         root.child(shape)
     }
