@@ -52,16 +52,18 @@ impl RectF {
     }
 }
 
-/// Design sizes at 100 %.
-pub const CLOSED_NOTCH: (f32, f32) = (196.0, 34.0);
-pub const CLOSED_PILL: (f32, f32) = (176.0, 34.0);
-pub const OPEN_SIZE: (f32, f32) = (520.0, 330.0);
-/// The closed island while a song plays: the cover, the title, and a menu: a bar a little wider than the closed one.
-pub const MINI_SIZE: (f32, f32) = (250.0, 32.0);
-/// Peek: the closed island widened a little to show a new notification's title.
-pub const PEEK_SIZE: (f32, f32) = (380.0, 66.0);
-/// The transparent margin around the open island for its shadow.
+/// Design sizes at 100 % (matched to the reference NotchPixel proportions).
+pub const CLOSED_NOTCH: (f32, f32) = (190.0, 30.0);
+pub const CLOSED_PILL: (f32, f32) = (172.0, 30.0);
+pub const OPEN_SIZE: (f32, f32) = (390.0, 270.0);
+/// The closed island while a song plays: the cover, the title, and a menu.
+pub const MINI_SIZE: (f32, f32) = (248.0, 30.0);
+/// Peek: the closed island widened to show a new notification.
+pub const PEEK_SIZE: (f32, f32) = (360.0, 62.0);
+/// The transparent margin around the open island for its shadow / spring overshoot.
 pub const SHADOW_MARGIN: f32 = 36.0;
+/// How tall the invisible wake strip along the very top edge is at 100 %.
+pub const WAKE_H: f32 = 6.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Layout {
@@ -100,8 +102,8 @@ pub fn layout(style: Style, size_percent: u32, pill_gap: u32, monitor: RectF) ->
 
     let (closed_radii, open_radii) = match style {
         // square against the top edge, round below
-        Style::Notch => ((0.0, ch * 0.5), (0.0, 28.0 * k)),
-        Style::Pill => ((ch * 0.5, ch * 0.5), (30.0 * k, 30.0 * k)),
+        Style::Notch => ((0.0, ch * 0.5), (0.0, 26.0 * k)),
+        Style::Pill => ((ch * 0.5, ch * 0.5), (26.0 * k, 26.0 * k)),
     };
     Layout { window, closed: rect(cw, ch), peek: rect(pw, ph), mini: rect(mw, mh), open: rect(ow, oh), closed_radii, open_radii, scale: k }
 }
@@ -109,11 +111,11 @@ pub fn layout(style: Style, size_percent: u32, pill_gap: u32, monitor: RectF) ->
 /// How tall the open island is for a tab, in design px at 100 %. `items` is how many rows the tab lists.
 pub fn open_height(tab: crate::state::Tab, items: usize) -> f32 {
     use crate::state::Tab;
-    let bar = 44.0;
+    let bar = 38.0;
     match tab {
-        Tab::Music => 212.0,
-        Tab::Notifications => (bar + 14.0 + 76.0 * items.clamp(1, 3) as f32).min(OPEN_SIZE.1),
-        Tab::Clipboard => (bar + 14.0 + 38.0 * items.clamp(1, 5) as f32 + 34.0).clamp(170.0, OPEN_SIZE.1),
+        Tab::Music => 162.0,
+        Tab::Notifications => (bar + 12.0 + 68.0 * items.clamp(1, 3) as f32).clamp(136.0, OPEN_SIZE.1),
+        Tab::Clipboard => (bar + 12.0 + 36.0 + 44.0 * items.clamp(1, 4) as f32).clamp(168.0, OPEN_SIZE.1),
         Tab::Settings => OPEN_SIZE.1,
     }
 }
@@ -151,10 +153,23 @@ pub fn hit(shape: RectF, x: f32, y: f32) -> bool {
     shape.contains(x, y)
 }
 
-/// The invisible strip along the top edge that wakes a closed island, in screen coordinates: as wide as the closed island,
-/// one logical px tall at the screen edge so a pointer thrown at the top always lands on it (a notch is at y = 0).
+/// The invisible strip along the top edge that wakes a closed or hidden island, in screen coordinates: centred horizontally
+/// on the window and at least 220 px wide (at 100 %), [`WAKE_H`] tall at the screen edge so a pointer thrown at the top lands on it.
 pub fn wake_zone(l: &Layout) -> RectF {
-    RectF::new(l.window.x + l.closed.x, l.window.y, l.closed.w, l.closed.bottom())
+    let w = l.closed.w.max(220.0 * l.scale);
+    let x = l.window.x + (l.window.w - w) / 2.0;
+    RectF::new(x, l.window.y, w, (WAKE_H * l.scale).min(l.closed.h))
+}
+
+/// Whether the pointer at screen position `(x, y)` counts as hovering the island.
+/// Handles both Notch and floating Pill mode (bridging the gap between the top edge `l.window.y` and `shape_screen.y`
+/// so hovering the very top in Pill mode never flickers open -> closed -> open).
+pub fn hit_hover(l: &Layout, shape_screen: RectF, open: bool, hidden: bool, x: f32, y: f32) -> bool {
+    if hidden && !open {
+        return wake_zone(l).contains(x, y);
+    }
+    let bridge = x >= shape_screen.x && x < shape_screen.right() && y >= l.window.y && y <= shape_screen.y;
+    shape_screen.contains(x, y) || bridge || (!open && wake_zone(l).contains(x, y))
 }
 
 #[cfg(test)]
@@ -250,8 +265,27 @@ mod tests {
         let l = layout(Style::Pill, 100, 20, MON);
         let z = wake_zone(&l);
         assert_eq!(z.y, 0.0);
+        assert!(z.h <= WAKE_H * l.scale + 0.01);
+        assert!(z.w >= 220.0 * l.scale - 0.01);
         // even a floating pill wakes when the pointer is thrown at the top edge above it
         assert!(z.contains(960.0, 0.0));
-        assert!(z.bottom() >= l.closed.bottom());
+        assert!(z.contains(960.0, z.h - 0.01));
+    }
+
+    #[test]
+    fn pill_top_edge_stays_inside_closed_and_open() {
+        let l = layout(Style::Pill, 100, 8, MON);
+        let closed_s = RectF::new(l.window.x + l.closed.x, l.window.y + l.closed.y, l.closed.w, l.closed.h);
+        let open_s = RectF::new(l.window.x + l.open.x, l.window.y + l.open.y, l.open.w, l.open.h);
+        // Pointer at very top above the floating pill must count as inside for both closed and open (no flicker).
+        assert!(hit_hover(&l, closed_s, false, false, 960.0, 0.0));
+        assert!(hit_hover(&l, closed_s, false, false, 960.0, 4.0));
+        assert!(hit_hover(&l, open_s, true, false, 960.0, 0.0));
+        assert!(hit_hover(&l, open_s, true, false, 960.0, 4.0));
+        // When hidden and closed, only the thin wake strip activates it.
+        assert!(hit_hover(&l, closed_s, false, true, 960.0, 2.0));
+        assert!(!hit_hover(&l, closed_s, false, true, 960.0, 20.0));
+        // Far to the side is always outside.
+        assert!(!hit_hover(&l, open_s, true, false, 100.0, 0.0));
     }
 }

@@ -70,6 +70,8 @@ pub struct Settings {
     pub music: bool,
     /// When a player starts (a video in the browser, say), the others that were playing are paused.
     pub music_pause_others: bool,
+    /// Briefly shows the mini bar when the song changes, even while paused.
+    pub mini_on_change: bool,
     /// Which players the music tab may show: everything, only the listed ones, or everything but the listed ones.
     pub music_filter: FilterMode,
     /// The players named in the filter (`Spotify.exe`, `Chrome`, ...); a name matches a player however Windows spells it.
@@ -80,6 +82,8 @@ pub struct Settings {
     /// Writes the clipboard history to disk so it survives a restart. Off by default: copied text can be a password.
     pub clipboard_persist: bool,
     pub start_with_windows: bool,
+    /// Quits when rustyfiles exits.
+    pub close_with_rustyfiles: bool,
     /// Fewer and shorter movements.
     pub reduce_motion: bool,
 }
@@ -101,12 +105,14 @@ impl Default for Settings {
             notification_seconds: 5,
             music: true,
             music_pause_others: false,
+            mini_on_change: true,
             music_filter: FilterMode::Off,
             music_apps: Vec::new(),
             clipboard: true,
             clipboard_max: 100,
             clipboard_persist: false,
             start_with_windows: false,
+            close_with_rustyfiles: false,
             reduce_motion: false,
         }
     }
@@ -187,7 +193,7 @@ mod tests {
 
     #[test]
     fn round_trips() {
-        let s = Settings { style: Style::Pill, backdrop: Backdrop::Acrylic, music: false, ..Settings::default() };
+        let s = Settings { style: Style::Pill, backdrop: Backdrop::Acrylic, music: false, mini_on_change: false, close_with_rustyfiles: true, ..Settings::default() };
         assert_eq!(Settings::parse(&s.to_toml()).unwrap(), s);
     }
 

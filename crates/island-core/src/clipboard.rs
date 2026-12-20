@@ -9,6 +9,14 @@ use serde::{Deserialize, Serialize};
 /// Anything longer is not "a clip" (a whole file pasted into an editor) and is not kept.
 pub const MAX_BYTES: usize = 64 * 1024;
 
+/// Metadata for a copied image entry; the actual PNG bytes live in the app layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageMeta {
+    pub width: u32,
+    pub height: u32,
+    pub hash: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     pub id: u64,
@@ -16,6 +24,8 @@ pub struct Entry {
     /// Unix seconds of the last time it was copied.
     pub at: u64,
     pub pinned: bool,
+    #[serde(default)]
+    pub image: Option<ImageMeta>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -41,13 +51,13 @@ impl History {
         self.entries.is_empty()
     }
 
-    /// Adds a copy. Returns whether the history changed. Copying the same text again moves it to the front (keeping its pin);
+    /// Adds a text copy. Returns whether the history changed. Copying the same text again moves it to the front (keeping its pin);
     /// beyond `max` entries the oldest unpinned ones go.
     pub fn push(&mut self, text: &str, at: u64, max: usize) -> bool {
         if text.trim().is_empty() || text.len() > MAX_BYTES {
             return false;
         }
-        if let Some(i) = self.entries.iter().position(|e| e.text == text) {
+        if let Some(i) = self.entries.iter().position(|e| e.image.is_none() && e.text == text) {
             let mut e = self.entries.remove(i);
             e.at = at;
             let unchanged = i == 0;
@@ -56,9 +66,29 @@ impl History {
         }
         let id = self.next_id;
         self.next_id += 1;
-        self.entries.insert(0, Entry { id, text: text.to_string(), at, pinned: false });
+        self.entries.insert(0, Entry { id, text: text.to_string(), at, pinned: false, image: None });
         self.trim(max);
         true
+    }
+
+    /// Adds an image copy (deduplicated by `hash`). Returns `Some(id)` when the history changed (new or moved to front).
+    pub fn push_image(&mut self, width: u32, height: u32, hash: u64, at: u64, max: usize) -> Option<u64> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        if let Some(i) = self.entries.iter().position(|e| e.image.is_some_and(|m| m.hash == hash)) {
+            let mut e = self.entries.remove(i);
+            e.at = at;
+            let id = e.id;
+            self.entries.insert(0, e);
+            return (i != 0).then_some(id);
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let meta = ImageMeta { width, height, hash };
+        self.entries.insert(0, Entry { id, text: format!("Image {width}×{height}"), at, pinned: false, image: Some(meta) });
+        self.trim(max);
+        Some(id)
     }
 
     /// Drops the oldest unpinned entries until at most `max` remain (pinned ones never go, so a history of only pins can exceed it).
@@ -121,7 +151,7 @@ impl History {
     pub fn from_json(text: &str, max: usize) -> History {
         let mut h: History = serde_json::from_str(text).unwrap_or_default();
         h.next_id = h.entries.iter().map(|e| e.id + 1).max().unwrap_or(0).max(h.next_id);
-        h.entries.retain(|e| !e.text.trim().is_empty() && e.text.len() <= MAX_BYTES);
+        h.entries.retain(|e| e.image.is_some() || (!e.text.trim().is_empty() && e.text.len() <= MAX_BYTES));
         h.trim(max);
         h
     }
@@ -251,5 +281,28 @@ mod tests {
         assert_eq!(preview("a\n  b\t c", 20), "a b c");
         assert_eq!(preview("héllo wörld, long text", 8), "héllo w…");
         assert_eq!(preview("short", 8), "short");
+    }
+
+    #[test]
+    fn image_entries_dedup_pin_trim_and_round_trip() {
+        let mut h = History::new();
+        let id1 = h.push_image(800, 600, 0xdead_beef, 1, 2).expect("new image");
+        assert_eq!(h.entries()[0].text, "Image 800×600");
+        assert_eq!(h.entries()[0].image, Some(ImageMeta { width: 800, height: 600, hash: 0xdead_beef }));
+        assert_eq!(h.push_image(800, 600, 0xdead_beef, 2, 2), None, "same hash at front is a no-op");
+        h.toggle_pin(id1);
+        h.push("note", 3, 2);
+        assert_eq!(h.push_image(800, 600, 0xdead_beef, 4, 2), Some(id1));
+        assert!(h.entries()[0].pinned);
+        assert_eq!(h.entries()[0].id, id1);
+        // Searching finds image entries by dimension
+        assert_eq!(h.view("800").len(), 1);
+        // Trim drops unpinned text, never pinned image
+        h.push_image(100, 100, 0x1234, 5, 2);
+        assert_eq!(h.len(), 2);
+        assert!(h.entries().iter().any(|e| e.id == id1));
+        // JSON round-trip preserves image metadata
+        let reloaded = History::from_json(&h.to_json(), 10);
+        assert_eq!(reloaded.entries(), h.entries());
     }
 }
