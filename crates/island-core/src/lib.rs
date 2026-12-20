@@ -6,6 +6,7 @@
 pub mod clipboard;
 pub mod cover;
 pub mod geometry;
+pub mod marquee;
 pub mod media;
 pub mod motion;
 pub mod notifications;

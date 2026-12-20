@@ -166,7 +166,7 @@ pub fn set_region(hwnd: HWND, x0: i32, y0: i32, x1: i32, y1: i32, top: i32, bott
         let (top, bottom) = (cap(top), cap(bottom));
         let part = |radius: i32, ya: i32, yb: i32| -> HRGN {
             let round = if radius > 0 {
-                CreateRoundRectRgn(x0, y0, x1 + 1, y1 + 1, radius * 2, radius * 2)
+                CreateRoundRectRgn(x0, y0, x1, y1, radius * 2, radius * 2)
             } else {
                 CreateRectRgn(x0, y0, x1, y1)
             };

@@ -21,6 +21,7 @@ use gpui_kit::*;
 use island_core::clipboard::{History, preview};
 use island_core::cover::{Cover, Rect};
 use island_core::geometry::{self, Layout, RectF};
+use island_core::marquee::{self, Marquee};
 use island_core::media::{self, AppFilter, AutoPause};
 use island_core::motion::{Anim, Spring};
 use island_core::notifications::{Feed, ago};
@@ -318,6 +319,10 @@ struct IslandView {
     media_seen: bool,
     /// Measured boxes for marquee scrolling texts.
     mq_boxes: RefCell<HashMap<String, Rc<Cell<Bounds<Pixels>>>>>,
+    /// Scroll state per scrolling text: the machine, when it last moved, and whether the text overflows its box.
+    mq: RefCell<HashMap<String, (Marquee, Instant, bool)>>,
+    /// Set while some text is scrolling, so the loop keeps drawing.
+    mq_active: Cell<bool>,
 }
 
 impl IslandView {
@@ -485,6 +490,8 @@ impl IslandView {
             last_sig: None,
             media_seen: false,
             mq_boxes: RefCell::new(HashMap::new()),
+            mq: RefCell::new(HashMap::new()),
+            mq_active: Cell::new(false),
             settings,
         };
         this.place_window();
@@ -601,12 +608,15 @@ impl IslandView {
             changed = true;
         }
 
+        let scrolling = self.mq_active.replace(false);
+        changed |= scrolling;
         if changed {
             cx.notify();
         }
 
         let near_top = py_ >= self.monitor.y - 2.0 && py_ <= self.monitor.y + 80.0;
         let busy = self.animating
+            || scrolling
             || self.island.mode() != Mode::Closed
             || near_top
             || self.drag_seek.is_some()
@@ -1059,7 +1069,9 @@ impl IslandView {
         svg().path(path).size(px(size)).flex_none().text_color(rgb(color))
     }
 
-    /// Long text that scrolls smoothly when wider than its box (only when `animate` is true and measured).
+    /// Text that scrolls when wider than its box (see `island_core::marquee`). With `auto` it loops by itself (mini bar,
+    /// notifications); otherwise a hover starts one round trip, which goes on without the pointer, and a pointer that returns
+    /// while it moves holds it still. With `animate` false it stays at its start.
     fn scroll_text(
         &self,
         id: String,
@@ -1069,7 +1081,9 @@ impl IslandView {
         color: u32,
         grow: bool,
         animate: bool,
+        auto: bool,
         window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let k = self.layout.scale;
         let font_size = px(size * k);
@@ -1082,34 +1096,30 @@ impl IslandView {
         let cell = self.mq_boxes.borrow_mut().entry(id.clone()).or_default().clone();
         let box_w = f32::from(cell.get().size.width);
         let overflow = text_w - box_w;
-        let label = |t: SharedString| {
-            div()
-                .text_size(font_size)
-                .text_color(rgb(color))
-                .when(bold, |d| d.font_weight(FontWeight::BOLD))
-                .child(t)
+        let can = animate && box_w > 1.0 && overflow > 2.0;
+        let dist = overflow + 14.0 * k;
+        let off = {
+            let mut all = self.mq.borrow_mut();
+            let e = all.entry(id.clone()).or_insert((Marquee::default(), Instant::now(), false));
+            let dt = e.1.elapsed().as_secs_f32();
+            e.1 = Instant::now();
+            e.2 = can;
+            let o = if can { e.0.advance(dt, dist, marquee::SPEED * k, auto) } else { e.0.advance(dt, 0.0, 1.0, auto) };
+            if e.0.moving() {
+                self.mq_active.set(true);
+            }
+            o
         };
-        let strip = if animate && box_w > 1.0 && overflow > 2.0 {
-            let gap = px(42.0 * k);
-            let period = text_w + f32::from(gap);
-            let secs = (period / 28.0).clamp(4.0, 28.0);
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .child(label(text.clone()))
-                .child(div().w(gap).flex_none())
-                .child(label(text))
-                .with_animation(
-                    id,
-                    Animation::new(Duration::from_secs_f32(secs)).repeat(),
-                    move |el, d| el.left(px(-period * d)),
-                )
-                .into_any_element()
-        } else {
-            div().flex_none().flex().items_center().child(label(text)).into_any_element()
-        };
+        let strip = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .relative()
+            .left(px(-off))
+            .child(div().text_size(font_size).text_color(rgb(color)).when(bold, |d| d.font_weight(FontWeight::BOLD)).child(text));
+        let hover_id = id.clone();
         let mut outer = div()
+            .id(SharedString::from(format!("mq-{id}")))
             .min_w(px(0.0))
             .h(font_size * 1.35)
             .flex()
@@ -1118,7 +1128,21 @@ impl IslandView {
             .relative()
             .child(canvas(move |b, _, _| cell.set(b), |_, _, _, _| {}).absolute().size_full())
             .child(strip);
-        outer = if grow { outer.flex_1() } else { outer.w_full() };
+        if !auto {
+            outer = outer.on_hover(cx.listener(move |this, inside: &bool, _, cx| {
+                let mut all = this.mq.borrow_mut();
+                let e = all.entry(hover_id.clone()).or_insert((Marquee::default(), Instant::now(), false));
+                let was = e.0.moving();
+                let can = e.2;
+                e.0.hover(*inside, can);
+                if !was && e.0.moving() {
+                    e.1 = Instant::now();
+                }
+                drop(all);
+                cx.notify();
+            }));
+        }
+        let outer = if grow { outer.flex_1() } else { outer.w_full() };
         outer.into_any_element()
     }
 
@@ -1374,7 +1398,7 @@ impl IslandView {
                             .flex()
                             .flex_col()
                             .gap(px(1.0 * k))
-                            .child(self.scroll_text("m-title".into(), title_str, 15.0, true, text_col, false, open_music, window))
+                            .child(self.scroll_text("m-title".into(), title_str, 15.0, true, text_col, false, open_music, false, window, cx))
                             .child(div().truncate().text_size(px(12.5 * k)).text_color(rgba(dim_col)).child(row.artist.clone())),
                     )
                     .child(
@@ -1584,7 +1608,7 @@ impl IslandView {
                     .min_w(px(0.0))
                     .flex()
                     .flex_col()
-                    .child(self.scroll_text(format!("nt-{id}"), n.title.clone().into(), 12.5, true, p.text, false, !compact, window))
+                    .child(self.scroll_text(format!("nt-{id}"), n.title.clone().into(), 12.5, true, p.text, false, !compact, true, window, cx))
                     .child(div().text_color(rgb(p.dim)).text_size(px(11.5 * k)).line_clamp(if compact { 1 } else { 2 }).child(n.body.clone())),
             )
             .child(
@@ -1951,7 +1975,7 @@ impl IslandView {
             )
     }
 
-    fn mini_content(&self, window: &mut Window, animate: bool) -> impl IntoElement {
+    fn mini_content(&self, window: &mut Window, animate: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let k = self.layout.scale;
         let p = self.pal;
         let row = self.current_row();
@@ -1971,7 +1995,7 @@ impl IslandView {
                 Some(t) => div().size(px(19.0 * k)).flex_none().child(img(t).size_full().rounded(px(6.0 * k)).object_fit(ObjectFit::Cover)).into_any_element(),
                 None => div().size(px(19.0 * k)).flex_none().rounded(px(6.0 * k)).bg(rgb(p.chip)).into_any_element(),
             })
-            .child(self.scroll_text("mini-title".into(), title, 11.5, false, p.text, true, animate, window))
+            .child(self.scroll_text("mini-title".into(), title, 11.5, false, p.text, true, animate, true, window, cx))
             .child(Self::icon("icons/ellipsis.svg", 13.0 * k, p.dim))
     }
 }
@@ -2018,12 +2042,13 @@ impl Render for IslandView {
         if let Some(h) = self.hwnd {
             let max_w = (l.window.w * scale).round() as i32;
             let max_h = (l.window.h * scale).round() as i32;
-            let x0 = ((r.x * scale).floor() as i32 - 1).clamp(0, max_w);
-            let y0 = ((r.y * scale).floor() as i32 - 1).clamp(0, max_h);
-            let x1 = ((r.right() * scale).ceil() as i32 + 1).clamp(x0, max_w);
-            let y1 = ((r.bottom() * scale).ceil() as i32 + 1).clamp(y0, max_h);
-            let rt = if top > 0.5 { (top * scale).round() as i32 + 1 } else { 0 };
-            let rb = if bottom > 0.5 { (bottom * scale).round() as i32 + 1 } else { 0 };
+            // Exactly the shape, no spare pixel: a spare one is a dark line around (and under) the rim.
+            let x0 = ((r.x * scale).round() as i32).clamp(0, max_w);
+            let y0 = ((r.y * scale).round() as i32).clamp(0, max_h);
+            let x1 = ((r.right() * scale).round() as i32).clamp(x0, max_w);
+            let y1 = ((r.bottom() * scale).round() as i32).clamp(y0, max_h);
+            let rt = if top > 0.5 { (top * scale).round() as i32 } else { 0 };
+            let rb = if bottom > 0.5 { (bottom * scale).round() as i32 } else { 0 };
             let key = [x0, y0, x1, y1, rt, rb, 1];
             if key != self.region {
                 self.region = key;
@@ -2094,7 +2119,7 @@ impl Render for IslandView {
             }
         } else if mini_v > 0.5 && (!self.island.hidden() || self.island.hidden_by_maximized()) {
             let mini_alpha = ((mini_v - 0.45) / 0.45).clamp(0.0, 1.0);
-            shape = shape.child(div().size_full().opacity(mini_alpha).child(self.mini_content(window, true)));
+            shape = shape.child(div().size_full().opacity(mini_alpha).child(self.mini_content(window, true, cx)));
         }
         shape = shape.child(
             div()
