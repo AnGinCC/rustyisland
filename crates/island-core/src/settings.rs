@@ -43,6 +43,20 @@ pub enum Monitor {
     FollowPointer,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IdleNotch {
+    #[default]
+    Empty,
+    Battery,
+    Time,
+    Date,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -63,11 +77,18 @@ pub struct Settings {
     pub hide_on_fullscreen: bool,
     /// Also slides away while a window is maximized. Off by default.
     pub hide_on_maximized: bool,
-    /// Windows' own toasts are shown in the island. The user must turn Windows' pop-ups off to avoid doubles.
+    /// Legacy setting retained for backward-compatible TOML deserialization (tabs are always shown).
+    #[serde(default = "default_true", skip_serializing)]
     pub notifications: bool,
     /// How long a new notification shows in the closed island, in seconds (2 to 15).
     pub notification_seconds: u32,
+    /// Legacy setting retained for backward-compatible TOML deserialization (tabs are always shown).
+    #[serde(default = "default_true", skip_serializing)]
     pub music: bool,
+    /// Whether the blurred cover art wash shows behind the Music player tab.
+    pub music_blur: bool,
+    /// What the closed notch displays when idle (no music, timer, upcoming event, or OSD).
+    pub idle_notch: IdleNotch,
     /// When a player starts (a video in the browser, say), the others that were playing are paused.
     pub music_pause_others: bool,
     /// Briefly shows the mini player when the song changes while paused or hidden by a maximized window (never over full screen).
@@ -76,6 +97,8 @@ pub struct Settings {
     pub music_filter: FilterMode,
     /// The players named in the filter (`Spotify.exe`, `Chrome`, ...); a name matches a player however Windows spells it.
     pub music_apps: Vec<String>,
+    /// Legacy setting retained for backward-compatible TOML deserialization (tabs are always shown).
+    #[serde(default = "default_true", skip_serializing)]
     pub clipboard: bool,
     /// How many clipboard entries are kept (10 to 500). Pinned ones are never dropped.
     pub clipboard_max: u32,
@@ -104,6 +127,8 @@ impl Default for Settings {
             notifications: true,
             notification_seconds: 5,
             music: true,
+            music_blur: true,
+            idle_notch: IdleNotch::Empty,
             music_pause_others: false,
             mini_on_change: true,
             music_filter: FilterMode::Off,
@@ -144,20 +169,10 @@ impl Settings {
         AppFilter::new(self.music_filter, self.music_apps.clone())
     }
 
-    /// The tabs that are switched on, in the order they are shown.
+    /// The main tabs, always shown in order.
     pub fn tabs(&self) -> Vec<crate::state::Tab> {
         use crate::state::Tab;
-        let mut v = Vec::new();
-        if self.music {
-            v.push(Tab::Music);
-        }
-        if self.notifications {
-            v.push(Tab::Notifications);
-        }
-        if self.clipboard {
-            v.push(Tab::Clipboard);
-        }
-        v
+        vec![Tab::Music, Tab::Calendar, Tab::Timer, Tab::Notifications, Tab::Clipboard]
     }
 }
 
@@ -176,6 +191,8 @@ mod tests {
         assert_eq!(s.style, Style::Pill);
         assert_eq!(s.backdrop, Backdrop::MicaAlt);
         assert!(s.open_on_hover);
+        assert!(s.music_blur);
+        assert_eq!(s.idle_notch, IdleNotch::Empty);
         assert_eq!(s.size_percent, 100);
     }
 
@@ -189,12 +206,33 @@ mod tests {
     fn wrong_type_is_an_error_not_a_panic() {
         assert!(Settings::parse("size_percent = \"big\"").is_err());
         assert!(Settings::parse("backdrop = \"plasma\"").is_err());
+        assert!(Settings::parse("idle_notch = \"weather\"").is_err());
     }
 
     #[test]
     fn round_trips() {
-        let s = Settings { style: Style::Pill, backdrop: Backdrop::Acrylic, music: false, mini_on_change: false, close_with_rustyfiles: true, ..Settings::default() };
-        assert_eq!(Settings::parse(&s.to_toml()).unwrap(), s);
+        let s = Settings {
+            style: Style::Pill,
+            backdrop: Backdrop::Acrylic,
+            music_blur: false,
+            idle_notch: IdleNotch::Battery,
+            mini_on_change: false,
+            close_with_rustyfiles: true,
+            ..Settings::default()
+        };
+        let toml_text = s.to_toml();
+        assert!(!toml_text.contains("\nmusic ="), "legacy tab bool omitted on save");
+        assert!(!toml_text.contains("\nnotifications ="));
+        assert!(!toml_text.contains("\nclipboard ="));
+        assert_eq!(Settings::parse(&toml_text).unwrap(), s);
+    }
+
+    #[test]
+    fn idle_notch_variants_round_trip() {
+        for mode in [IdleNotch::Empty, IdleNotch::Battery, IdleNotch::Time, IdleNotch::Date] {
+            let s = Settings { idle_notch: mode, ..Settings::default() };
+            assert_eq!(Settings::parse(&s.to_toml()).unwrap().idle_notch, mode);
+        }
     }
 
     #[test]
@@ -208,11 +246,10 @@ mod tests {
     }
 
     #[test]
-    fn tabs_follow_the_switches() {
+    fn all_tabs_are_always_enabled_even_with_legacy_toml() {
         use crate::state::Tab;
-        let s = Settings { music: false, ..Settings::default() };
-        assert_eq!(s.tabs(), vec![Tab::Notifications, Tab::Clipboard]);
-        let none = Settings { music: false, notifications: false, clipboard: false, ..Settings::default() };
-        assert!(none.tabs().is_empty());
+        let legacy = Settings::parse("music = false\nnotifications = false\nclipboard = false\n").unwrap();
+        assert_eq!(legacy.tabs(), vec![Tab::Music, Tab::Calendar, Tab::Timer, Tab::Notifications, Tab::Clipboard]);
+        assert_eq!(Settings::default().tabs(), vec![Tab::Music, Tab::Calendar, Tab::Timer, Tab::Notifications, Tab::Clipboard]);
     }
 }

@@ -58,6 +58,10 @@ pub const CLOSED_PILL: (f32, f32) = (172.0, 30.0);
 pub const OPEN_SIZE: (f32, f32) = (390.0, 270.0);
 /// The closed island while a song plays: the cover, the title, and a menu.
 pub const MINI_SIZE: (f32, f32) = (248.0, 30.0);
+/// The closed island while a volume or brightness OSD is flashing.
+pub const OSD_SIZE: (f32, f32) = (256.0, 34.0);
+/// The closed island while a timer is running.
+pub const TIMER_MINI_SIZE: (f32, f32) = (212.0, 30.0);
 /// Peek: the closed island widened to show a new notification.
 pub const PEEK_SIZE: (f32, f32) = (360.0, 62.0);
 /// The transparent margin around the open island for its shadow / spring overshoot.
@@ -69,15 +73,24 @@ pub const WAKE_H: f32 = 6.0;
 pub struct Layout {
     /// The whole window, in logical px on the screen.
     pub window: RectF,
-    /// The island's three shapes, in window coordinates.
+    /// The island's shapes, in window coordinates.
     pub closed: RectF,
     pub peek: RectF,
     pub mini: RectF,
+    pub osd: RectF,
     pub open: RectF,
     /// Corner radii of the shape (top, bottom), logical px, at each end of the animation.
     pub closed_radii: (f32, f32),
     pub open_radii: (f32, f32),
     pub scale: f32,
+}
+
+/// Concave top-left & top-right ear radius for `Style::Notch` (0 for `Style::Pill`).
+pub fn notch_ear(style: Style, scale: f32, r: RectF) -> f32 {
+    match style {
+        Style::Notch => (11.0 * scale).min(r.h * 0.36).max(0.0),
+        Style::Pill => 0.0,
+    }
 }
 
 /// The layout on `monitor` (logical px, screen coordinates). `size_percent` is Settings::size_percent.
@@ -92,6 +105,7 @@ pub fn layout(style: Style, size_percent: u32, pill_gap: u32, monitor: RectF) ->
     let (ow, oh) = (OPEN_SIZE.0 * k, OPEN_SIZE.1 * k);
     let (pw, ph) = (PEEK_SIZE.0 * k, PEEK_SIZE.1 * k);
     let (mw, mh) = (MINI_SIZE.0 * k, MINI_SIZE.1 * k);
+    let (dw, dh) = (OSD_SIZE.0 * k, OSD_SIZE.1 * k);
     let margin = SHADOW_MARGIN * k;
 
     let win_w = ow + 2.0 * margin;
@@ -105,7 +119,7 @@ pub fn layout(style: Style, size_percent: u32, pill_gap: u32, monitor: RectF) ->
         Style::Notch => ((0.0, ch * 0.5), (0.0, 26.0 * k)),
         Style::Pill => ((ch * 0.5, ch * 0.5), (26.0 * k, 26.0 * k)),
     };
-    Layout { window, closed: rect(cw, ch), peek: rect(pw, ph), mini: rect(mw, mh), open: rect(ow, oh), closed_radii, open_radii, scale: k }
+    Layout { window, closed: rect(cw, ch), peek: rect(pw, ph), mini: rect(mw, mh), osd: rect(dw, dh), open: rect(ow, oh), closed_radii, open_radii, scale: k }
 }
 
 /// How tall the open island is for a tab, in design px at 100 %. `items` is how many rows the tab lists.
@@ -113,7 +127,9 @@ pub fn open_height(tab: crate::state::Tab, items: usize) -> f32 {
     use crate::state::Tab;
     let bar = 38.0;
     match tab {
-        Tab::Music => 162.0,
+        Tab::Music => 168.0,
+        Tab::Calendar => 238.0,
+        Tab::Timer => 176.0,
         Tab::Notifications => (bar + 12.0 + 68.0 * items.clamp(1, 3) as f32).clamp(136.0, OPEN_SIZE.1),
         Tab::Clipboard => (bar + 12.0 + 36.0 + 44.0 * items.clamp(1, 4) as f32).clamp(168.0, OPEN_SIZE.1),
         Tab::Settings => OPEN_SIZE.1,
@@ -287,5 +303,21 @@ mod tests {
         assert!(!hit_hover(&l, closed_s, false, true, 960.0, 20.0));
         // Far to the side is always outside.
         assert!(!hit_hover(&l, open_s, true, false, 100.0, 0.0));
+    }
+
+    #[test]
+    fn notch_ears_fit_inside_window_and_pill_has_none() {
+        for pct in [60, 100, 160] {
+            let l = layout(Style::Notch, pct, 8, MON);
+            let ear_closed = notch_ear(Style::Notch, l.scale, l.closed);
+            let ear_open = notch_ear(Style::Notch, l.scale, l.open);
+            assert!(ear_closed > 0.0 && ear_open > 0.0);
+            assert!(l.closed.x - ear_closed >= 0.0 && l.closed.right() + ear_closed <= l.window.w);
+            assert!(l.open.x - ear_open >= 0.0 && l.open.right() + ear_open <= l.window.w);
+            assert_eq!(notch_ear(Style::Pill, l.scale, l.closed), 0.0);
+            assert!(l.osd.x >= 0.0 && l.osd.right() <= l.window.w && l.osd.bottom() <= l.window.h);
+        }
+        assert!(open_height(crate::state::Tab::Calendar, 0) > open_height(crate::state::Tab::Music, 1));
+        assert!(open_height(crate::state::Tab::Timer, 0) <= OPEN_SIZE.1);
     }
 }

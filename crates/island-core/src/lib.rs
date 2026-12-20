@@ -3,7 +3,10 @@
 //! The app crate (`rustyisland`) only turns these into windows: it feeds events in (pointer, clipboard, media, toast,
 //! full screen), asks `Island::target` what the shape should be, and draws it.
 
+pub mod calendar;
 pub mod clipboard;
+pub mod clock;
+pub mod color;
 pub mod cover;
 pub mod geometry;
 pub mod marquee;
@@ -12,3 +15,4 @@ pub mod motion;
 pub mod notifications;
 pub mod settings;
 pub mod state;
+pub mod timer;

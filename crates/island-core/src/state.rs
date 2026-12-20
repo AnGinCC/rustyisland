@@ -7,6 +7,8 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
     Music,
+    Calendar,
+    Timer,
     Notifications,
     Clipboard,
     /// The gear: the island's own settings. Always available.
