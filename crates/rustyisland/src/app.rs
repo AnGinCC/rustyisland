@@ -115,7 +115,7 @@ pub fn run() {
     win::log::install_panic_hook();
     let quit = std::env::args().any(|a| a == "--quit");
     let Some(_guard) = win::instance::acquire(quit) else { return };
-    win::log::log("start");
+    win::log::log(&format!("start v{} (rf-gpui build)", env!("CARGO_PKG_VERSION")));
     gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(|cx| {
         gpui_kit::init(cx);
         let settings = load_settings();
