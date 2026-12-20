@@ -284,7 +284,6 @@ struct IslandView {
     mini: Anim,
     oh: Anim,
     animating: bool,
-    last_top_check: f64,
     last_clock_tick: f64,
     region: [i32; 7],
     feed: Feed,
@@ -354,12 +353,27 @@ impl IslandView {
         if let Some(h) = hwnd {
             win::window::make_overlay(h);
         }
-        let mon_phys = Rect::new(
-            (monitor.x * scale).round() as i32,
-            (monitor.y * scale).round() as i32,
-            (monitor.right() * scale).round() as i32,
-            (monitor.bottom() * scale).round() as i32,
-        );
+        let (mon_phys, scale, monitor, layout) = if let Some((rect, mon_scale)) = hwnd.and_then(win::window::monitor_for_window) {
+            let r = Rect::new(rect.0, rect.1, rect.2, rect.3);
+            let s = if (window.scale_factor() - mon_scale).abs() > 0.001 { window.scale_factor() } else { mon_scale };
+            let m = RectF::new(
+                r.left as f32 / s,
+                r.top as f32 / s,
+                (r.right - r.left) as f32 / s,
+                (r.bottom - r.top) as f32 / s,
+            );
+            let l = geometry::layout(settings.style, settings.size_percent, settings.pill_gap, m);
+            (r, s, m, l)
+        } else {
+            let s = window.scale_factor();
+            let r = Rect::new(
+                (monitor.x * s).round() as i32,
+                (monitor.y * s).round() as i32,
+                (monitor.right() * s).round() as i32,
+                (monitor.bottom() * s).round() as i32,
+            );
+            (r, s, monitor, layout)
+        };
         let cover_mon = Arc::new(Mutex::new(mon_phys));
 
         let mut island = Island::new(timing(&settings));
@@ -441,7 +455,6 @@ impl IslandView {
             mini: Anim::new(0.0, Spring::SNAP),
             oh: Anim::new(geometry::open_height(Tab::Music, 1) as f64 * k, Spring::OPEN),
             animating: false,
-            last_top_check: 0.0,
             last_clock_tick: 0.0,
             region: [i32::MIN; 7],
             feed: Feed::new(50),
@@ -474,6 +487,7 @@ impl IslandView {
             mq_boxes: RefCell::new(HashMap::new()),
             settings,
         };
+        this.place_window();
         this.apply_backdrop(window, cx);
         this
     }
@@ -494,6 +508,10 @@ impl IslandView {
         }
 
         let mut changed = self.drain(now, window, cx);
+        if self.place_window() {
+            self.region = [i32::MIN; 7];
+            changed = true;
+        }
 
         let dark = dark_now(window, self.theme);
         if dark != self.dark {
@@ -511,14 +529,6 @@ impl IslandView {
                     cx.quit();
                     return Duration::from_millis(32);
                 }
-            }
-        }
-
-        // Only raise if another visible window is actually above us.
-        if now - self.last_top_check > 1.0 && (self.island.visible() || self.mini_flash_reveal(now)) {
-            self.last_top_check = now;
-            if let Some(h) = self.hwnd {
-                win::window::keep_on_top(h);
             }
         }
 
@@ -549,7 +559,7 @@ impl IslandView {
         let rev_before = self.island.revealed();
         self.island.pointer(now, inside);
         self.island.tick(now);
-        if !rev_before && self.island.revealed() {
+        if !rev_before && self.island.revealed() && self.island.hidden_by_fullscreen() {
             if let Some(h) = self.hwnd {
                 win::window::force_topmost(h);
             }
@@ -655,14 +665,14 @@ impl IslandView {
                 }
                 Event::ToastAccess(ok) => self.toast_access = Some(ok),
                 Event::Cover(cover) => {
-                    let before = self.island.visible();
+                    let was_fs = self.island.hidden_by_fullscreen();
                     self.island.fullscreen(cover == Cover::FullScreen);
                     self.island.maximized(cover == Cover::Maximized);
                     if self.island.hidden_by_fullscreen() {
                         self.mini_flash = 0.0;
                         self.mini = Anim::new(0.0, Spring::SNAP);
                     }
-                    if !before && self.island.visible() {
+                    if was_fs && !self.island.hidden_by_fullscreen() && self.island.visible() {
                         if let Some(h) = self.hwnd {
                             win::window::force_topmost(h);
                         }
@@ -683,11 +693,6 @@ impl IslandView {
                     if sig != self.last_sig {
                         if self.media_seen && sig.is_some() && self.settings.mini_on_change && !self.island.hidden_by_fullscreen() {
                             self.mini_flash = now + 6.0;
-                            if self.island.hidden_by_maximized() {
-                                if let Some(h) = self.hwnd {
-                                    win::window::force_topmost(h);
-                                }
-                            }
                         } else if sig.is_none() {
                             self.mini_flash = 0.0;
                         }
@@ -895,15 +900,18 @@ impl IslandView {
         }
     }
 
-    fn place_window(&self) {
-        let Some(h) = self.hwnd else { return };
+    fn place_window(&self) -> bool {
+        let Some(h) = self.hwnd else { return false };
         let (w, scale) = (self.layout.window, self.scale);
         let (pw, ph) = ((w.w * scale).round() as i32, (w.h * scale).round() as i32);
         let m = self.mon_phys;
         let x = m.left + ((m.right - m.left) - pw) / 2;
         match win::window::placement(h) {
-            Some(cur) if cur == (x, m.top, pw, ph) => {}
-            _ => win::window::place(h, x, m.top, pw, ph),
+            Some(cur) if cur == (x, m.top, pw, ph) => false,
+            _ => {
+                win::window::place(h, x, m.top, pw, ph);
+                true
+            }
         }
     }
 
@@ -977,11 +985,24 @@ impl IslandView {
         cx.notify();
     }
 
+    /// Concentrically insets the `rf-glass` shape by 1 device px inside the island's outer edge (except the flat top of a Notch)
+    /// so glass anti-aliasing never pokes past GPUI's rounded corners or 1 px border.
+    fn inset_glass_shape(&self, r: RectF, (top, bottom): (f32, f32)) -> ([f32; 4], f32) {
+        let scale = self.scale;
+        let (g, radius) = geometry::glass_shape(r, (top, bottom));
+        let inset = 1.0_f32;
+        let top_inset = if top > 0.5 { inset } else { 0.0 };
+        let gx = g.x * scale + inset;
+        let gy = g.y * scale + top_inset;
+        let gw = (g.w * scale - 2.0 * inset).max(0.0);
+        let gh = (g.h * scale - top_inset - inset).max(0.0);
+        let gr = (radius * scale - inset).max(0.0);
+        ([gx, gy, gw, gh], gr)
+    }
+
     fn glass_rect(&self) -> ([f32; 4], f32) {
-        let k = self.scale;
         let l = self.layout;
-        let (r, radius) = geometry::glass_shape(l.closed, geometry::radii(&l, 0.0, l.closed));
-        ([(r.x * k).round(), (r.y * k).round(), (r.w * k).round(), (r.h * k).round()], (radius * k).round())
+        self.inset_glass_shape(l.closed, geometry::radii(&l, 0.0, l.closed))
     }
 
     fn watch_glass(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1195,7 +1216,7 @@ impl IslandView {
                     img(blur)
                         .size_full()
                         .object_fit(ObjectFit::Cover)
-                        .opacity(0.95)
+                        .opacity(1.0)
                         .rounded_tl(px(top))
                         .rounded_tr(px(top))
                         .rounded_bl(px(bottom))
@@ -1431,7 +1452,7 @@ impl IslandView {
                             .items_center()
                             .text_size(px(11.0 * k))
                             .text_color(rgba(dim_col))
-                            .child(div().w(px(40.0 * k)).child(media::clock(shown_pos)))
+                            .child(div().w(px(44.0 * k)).child(media::clock(shown_pos)))
                             .child(
                                 div()
                                     .flex_1()
@@ -1439,51 +1460,66 @@ impl IslandView {
                                     .flex_row()
                                     .items_center()
                                     .justify_center()
-                                    .gap(px(5.0 * k))
-                                    .child(Self::icon(vol_icon, 13.0 * k, dim_hex))
                                     .child(
                                         div()
-                                            .id("vol")
-                                            .h(px(12.0 * k))
-                                            .w(px(88.0 * k))
-                                            .flex()
-                                            .items_center()
-                                            .cursor_pointer()
                                             .relative()
-                                            .child(canvas(move |b, _, _| vol_b.set(b), |_, _, _, _| {}).absolute().size_full())
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(5.0 * k))
+                                            .child(Self::icon(vol_icon, 13.0 * k, dim_hex))
                                             .child(
                                                 div()
-                                                    .h(px(3.5 * k))
-                                                    .w_full()
-                                                    .rounded_full()
-                                                    .bg(rgba(track_col))
-                                                    .child(div().h_full().w(relative(vol)).rounded_full().bg(rgba(prog_col))),
+                                                    .id("vol")
+                                                    .h(px(12.0 * k))
+                                                    .w(px(88.0 * k))
+                                                    .flex()
+                                                    .items_center()
+                                                    .cursor_pointer()
+                                                    .relative()
+                                                    .child(canvas(move |b, _, _| vol_b.set(b), |_, _, _, _| {}).absolute().size_full())
+                                                    .child(
+                                                        div()
+                                                            .h(px(3.5 * k))
+                                                            .w_full()
+                                                            .rounded_full()
+                                                            .bg(rgba(track_col))
+                                                            .child(div().h_full().w(relative(vol)).rounded_full().bg(rgba(prog_col))),
+                                                    )
+                                                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                                        this.set_vol(&vol_b2.get(), ev.position.x);
+                                                        cx.stop_propagation();
+                                                        cx.notify();
+                                                    }))
+                                                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                                                        if this.drag_vol.is_some() && ev.pressed_button == Some(MouseButton::Left) {
+                                                            let b = this.vol_b.get();
+                                                            this.set_vol(&b, ev.position.x);
+                                                            cx.notify();
+                                                        } else if this.drag_vol.is_some() {
+                                                            this.drag_vol = None;
+                                                            cx.notify();
+                                                        }
+                                                    }))
+                                                    .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                                        this.drag_vol = None;
+                                                        cx.notify();
+                                                    })),
                                             )
-                                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                                this.set_vol(&vol_b2.get(), ev.position.x);
-                                                cx.stop_propagation();
-                                                cx.notify();
-                                            }))
-                                            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                                                if this.drag_vol.is_some() && ev.pressed_button == Some(MouseButton::Left) {
-                                                    let b = this.vol_b.get();
-                                                    this.set_vol(&b, ev.position.x);
-                                                    cx.notify();
-                                                } else if this.drag_vol.is_some() {
-                                                    this.drag_vol = None;
-                                                    cx.notify();
-                                                }
-                                            }))
-                                            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                                                this.drag_vol = None;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(div().w(px(28.0 * k)).text_size(px(10.5 * k)).child(if self.drag_vol.is_some() {
-                                        format!("{}%", (vol * 100.0).round() as i32)
-                                    } else {
-                                        String::new()
-                                    })),
+                                            .when(self.drag_vol.is_some(), |d| {
+                                                d.child(
+                                                    div()
+                                                        .absolute()
+                                                        .left(px(112.0 * k))
+                                                        .top_0()
+                                                        .h_full()
+                                                        .flex()
+                                                        .items_center()
+                                                        .text_size(px(10.5 * k))
+                                                        .child(format!("{}%", (vol * 100.0).round() as i32)),
+                                                )
+                                            }),
+                                    ),
                             )
                             .child(div().w(px(44.0 * k)).flex().justify_end().child(format!("-{}", media::clock((dur - shown_pos).max(0.0))))),
                     ),
@@ -1999,9 +2035,8 @@ impl Render for IslandView {
                 .detach();
             }
             if self.settings.backdrop != Backdrop::Solid && self.glass.is_on() {
-                let (g, radius) = geometry::glass_shape(r, (top, bottom));
-                let dev = |v: f32| (v * scale).round();
-                self.glass.update(glass::options(self.dark, [dev(g.x), dev(g.y), dev(g.w), dev(g.h)], dev(radius)));
+                let (rect, radius) = self.inset_glass_shape(r, (top, bottom));
+                self.glass.update(glass::options(self.dark, rect, radius));
             }
         }
 
@@ -2014,13 +2049,15 @@ impl Render for IslandView {
             .top(px(r.y))
             .w(px(r.w))
             .h(px(r.h))
-            .bg(fill(self.settings.backdrop, self.dark, self.glass.running()))
+            .bg(if has_music_blur && content_alpha >= 0.99 {
+                rgba(0x0b0b0eff)
+            } else {
+                fill(self.settings.backdrop, self.dark, self.glass.running())
+            })
             .rounded_tl(px(top))
             .rounded_tr(px(top))
             .rounded_bl(px(bottom))
             .rounded_br(px(bottom))
-            .border_1()
-            .border_color(rgba(self.pal.border))
             .overflow_hidden()
             .text_size(px(12.5 * k))
             .on_click(cx.listener(|this, _, _, cx| {
@@ -2059,6 +2096,19 @@ impl Render for IslandView {
             let mini_alpha = ((mini_v - 0.45) / 0.45).clamp(0.0, 1.0);
             shape = shape.child(div().size_full().opacity(mini_alpha).child(self.mini_content(window, true)));
         }
+        shape = shape.child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .rounded_tl(px(top))
+                .rounded_tr(px(top))
+                .rounded_bl(px(bottom))
+                .rounded_br(px(bottom))
+                .border_1()
+                .border_color(rgba(self.pal.border)),
+        );
         root.child(shape)
     }
 }

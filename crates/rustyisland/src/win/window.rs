@@ -13,15 +13,16 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, HRGN, MONITOR_DEFAULTTONEAREST,
-    MONITORINFO, MonitorFromPoint, OffsetRgn, RGN_AND, RGN_OR, SetWindowRgn,
+    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow, OffsetRgn, RGN_AND, RGN_OR, SetWindowRgn,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DROPSHADOW, CallWindowProcW, DefWindowProcW, GCL_STYLE, GW_HWNDPREV, GWL_EXSTYLE, GWLP_WNDPROC, GetClassLongPtrW,
-    GetCursorPos, GetWindow, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IsWindowVisible, MA_NOACTIVATE, MINMAXINFO,
+    CS_DROPSHADOW, CallWindowProcW, DefWindowProcW, GCL_STYLE, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC, GetClassLongPtrW,
+    GetCursorPos, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IsWindowVisible, MA_NOACTIVATE, MINMAXINFO, SC_MINIMIZE,
     SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
     SetClassLongPtrW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, WM_GETMINMAXINFO, WM_MOUSEACTIVATE, WM_NCCALCSIZE,
-    WM_NCDESTROY, WNDPROC, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOPMOST, WS_EX_TOOLWINDOW,
+    WM_NCDESTROY, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING, WNDPROC, WS_CAPTION, WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 static FOCUSABLE: AtomicBool = AtomicBool::new(false);
@@ -44,6 +45,10 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             }
             return LRESULT(0);
         }
+        // Prevent DefWindowProcW from clamping window size/position.
+        WM_WINDOWPOSCHANGING => return LRESULT(0),
+        // Prevent the overlay from being minimized into a stub.
+        WM_SYSCOMMAND if (wp.0 & 0xFFF0) == SC_MINIMIZE as usize => return LRESULT(0),
         // Keep clicks from stealing focus from the foreground app (except while typing in clipboard search).
         WM_MOUSEACTIVATE if !FOCUSABLE.load(Ordering::Relaxed) => {
             return LRESULT(MA_NOACTIVATE as isize);
@@ -70,15 +75,23 @@ pub fn hwnd(window: &Window) -> Option<HWND> {
 /// Turns the GPUI window into a frameless, topmost, non-activating tool overlay with no DWM border/rounding/shadow.
 pub fn make_overlay(hwnd: HWND) {
     unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let frame_bits = WS_CAPTION.0 | WS_THICKFRAME.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0;
+        let new_style = (style & !frame_bits) | WS_POPUP.0 | WS_CLIPSIBLINGS.0;
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        let new_ex = (ex | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0 | WS_EX_NOACTIVATE.0) & !WS_EX_APPWINDOW.0;
-        if new_ex != ex {
+        let new_ex = (ex | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0 | WS_EX_NOACTIVATE.0) & !(WS_EX_APPWINDOW.0 | WS_EX_WINDOWEDGE.0);
+        if new_style != style || new_ex != ex {
             // Windows only updates taskbar/Alt+Tab membership when hidden and shown again.
             let was_visible = IsWindowVisible(hwnd).as_bool();
             if was_visible {
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex as isize);
+            if new_style != style {
+                SetWindowLongPtrW(hwnd, GWL_STYLE, new_style as isize);
+            }
+            if new_ex != ex {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex as isize);
+            }
             let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             if was_visible {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -201,32 +214,6 @@ pub fn force_topmost(hwnd: HWND) {
     }
 }
 
-/// Raises the window only if a visible non-empty window is currently above it in the z-order (avoids pointless 1 Hz DWM churn).
-pub fn keep_on_top(hwnd: HWND) {
-    unsafe {
-        let mut cur = hwnd;
-        let mut covered = false;
-        for _ in 0..64 {
-            match GetWindow(cur, GW_HWNDPREV) {
-                Ok(prev) if !prev.0.is_null() => {
-                    if IsWindowVisible(prev).as_bool() {
-                        let mut r = RECT::default();
-                        if GetWindowRect(prev, &mut r).is_ok() && r.right > r.left && r.bottom > r.top {
-                            covered = true;
-                            break;
-                        }
-                    }
-                    cur = prev;
-                }
-                _ => break,
-            }
-        }
-        if covered {
-            force_topmost(hwnd);
-        }
-    }
-}
-
 /// The island takes keyboard focus while a text field is in use (the clipboard search), and gives it back after.
 pub fn set_focusable(hwnd: HWND, focusable: bool) {
     FOCUSABLE.store(focusable, Ordering::Relaxed);
@@ -240,6 +227,21 @@ pub fn set_focusable(hwnd: HWND, focusable: bool) {
         if focusable {
             let _ = SetForegroundWindow(hwnd);
         }
+    }
+}
+
+/// The monitor containing a window (physical px): its rectangle and its scale (1.0 = 96 dpi).
+pub fn monitor_for_window(hwnd: HWND) -> Option<((i32, i32, i32, i32), f32)> {
+    unsafe {
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+            return None;
+        }
+        let (mut dx, mut dy) = (96u32, 96u32);
+        let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+        let r = mi.rcMonitor;
+        Some(((r.left, r.top, r.right, r.bottom), dx as f32 / 96.0))
     }
 }
 
