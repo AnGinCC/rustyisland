@@ -25,7 +25,7 @@ use island_core::marquee::{self, Marquee};
 use island_core::media::{self, AppFilter, AutoPause};
 use island_core::motion::{Anim, Spring};
 use island_core::notifications::{Feed, ago};
-use island_core::settings::{Backdrop, Monitor, Settings, Style};
+use island_core::settings::{Backdrop, FilterMode, Monitor, Settings, Style};
 use island_core::state::{Island, Mode, Tab, Timing};
 use windows::Win32::Foundation::HWND;
 
@@ -290,6 +290,7 @@ struct IslandView {
     feed: Feed,
     history: History,
     clip_view: ClipView,
+    filter_page: bool,
     clip_images: HashMap<u64, (Vec<u8>, Arc<win::image::Raw>)>,
     search: String,
     searching: bool,
@@ -465,6 +466,7 @@ impl IslandView {
             feed: Feed::new(50),
             history,
             clip_view: ClipView::All,
+            filter_page: false,
             clip_images,
             search: String::new(),
             searching: false,
@@ -1654,7 +1656,7 @@ impl IslandView {
 
     fn chip(
         &self,
-        id: &'static str,
+        id: impl Into<ElementId>,
         label: impl Into<SharedString>,
         on: bool,
         cx: &mut Context<Self>,
@@ -1672,6 +1674,31 @@ impl IslandView {
             .bg(rgba(if on { p.chip_on_bg } else { p.chip_off_bg }))
             .text_color(rgb(if on { p.chip_on_text } else { p.text }))
             .text_size(px(11.0 * k))
+            .child(label.into())
+            .on_click(cx.listener(move |this, _, window, cx| f(this, window, cx)))
+    }
+
+    /// Same as `chip` but tighter, for rows that must stay on one line.
+    fn chip_c(
+        &self,
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        on: bool,
+        cx: &mut Context<Self>,
+        f: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> impl IntoElement {
+        let k = self.layout.scale;
+        let p = self.pal;
+        div()
+            .id(id)
+            .flex_none()
+            .px(px(7.0 * k))
+            .py(px(2.5 * k))
+            .rounded_md()
+            .cursor_pointer()
+            .bg(rgba(if on { p.chip_on_bg } else { p.chip_off_bg }))
+            .text_color(rgb(if on { p.chip_on_text } else { p.text }))
+            .text_size(px(10.5 * k))
             .child(label.into())
             .on_click(cx.listener(move |this, _, window, cx| f(this, window, cx)))
     }
@@ -1899,6 +1926,9 @@ impl IslandView {
     }
 
     fn settings_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.filter_page {
+            return self.filter_body(cx).into_any_element();
+        }
         let k = self.layout.scale;
         let p = self.pal;
         let s = &self.settings;
@@ -1926,7 +1956,7 @@ impl IslandView {
             .child(self.toggle("t-monitor", if s.monitor == Monitor::Primary { "Monitor: main" } else { "Monitor: follows pointer" }, true, cx, |s| {
                 s.monitor = if s.monitor == Monitor::Primary { Monitor::FollowPointer } else { Monitor::Primary }
             }));
-        let mut backdrops = div().flex().flex_row().flex_wrap().gap(px(4.0 * k));
+        let mut backdrops = div().flex().flex_row().gap(px(3.0 * k));
         for (id, label, b) in [
             ("bd-glass", "HyperGlass", Backdrop::HyperGlass),
             ("bd-mica", "Mica", Backdrop::Mica),
@@ -1934,8 +1964,12 @@ impl IslandView {
             ("bd-acrylic", "Acrylic", Backdrop::Acrylic),
             ("bd-solid", "Solid", Backdrop::Solid),
         ] {
-            backdrops = backdrops.child(self.chip(id, label, s.backdrop == b, cx, move |t, w, cx| t.edit(w, cx, |s| s.backdrop = b)));
+            backdrops = backdrops.child(self.chip_c(id, label, s.backdrop == b, cx, move |t, w, cx| t.edit(w, cx, |s| s.backdrop = b)));
         }
+        backdrops = backdrops
+            .child(div().w(px(6.0 * k)))
+            .child(self.chip_c("style-notch", "Notch", s.style == Style::Notch, cx, |t, w, cx| t.edit(w, cx, |s| s.style = Style::Notch)))
+            .child(self.chip_c("style-pill", "Pill", s.style == Style::Pill, cx, |t, w, cx| t.edit(w, cx, |s| s.style = Style::Pill)));
         div()
             .flex_1()
             .flex()
@@ -1963,15 +1997,143 @@ impl IslandView {
                             .child(self.chip("bigger", "+", false, cx, |t, w, cx| t.edit(w, cx, |s| s.size_percent += 10))),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.0 * k))
-                            .child(self.chip("style-notch", "Notch", s.style == Style::Notch, cx, |t, w, cx| t.edit(w, cx, |s| s.style = Style::Notch)))
-                            .child(self.chip("style-pill", "Pill", s.style == Style::Pill, cx, |t, w, cx| t.edit(w, cx, |s| s.style = Style::Pill))),
+                        self.chip(
+                            "players",
+                            match s.music_filter {
+                                FilterMode::Off => "Players: all".to_string(),
+                                FilterMode::Allow => format!("Players: only {}", s.music_apps.len()),
+                                FilterMode::Block => format!("Players: except {}", s.music_apps.len()),
+                            },
+                            false,
+                            cx,
+                            |t, _, cx| {
+                                t.filter_page = true;
+                                cx.notify();
+                            },
+                        ),
                     )
                     .child(self.chip("quit", "Quit rustyisland", false, cx, |_, _, cx| cx.quit())),
+            )
+            .into_any_element()
+    }
+
+    /// Settings sub-page: which media players the island shows. `music_filter` picks the mode and
+    /// `music_apps` the list; edits go through `edit` so they save and re-filter immediately.
+    fn filter_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let k = self.layout.scale;
+        let p = self.pal;
+        let s = &self.settings;
+        let mut apps = div().flex().flex_row().flex_wrap().gap(px(5.0 * k));
+        for (i, name) in s.music_apps.iter().enumerate() {
+            let name = name.clone();
+            apps = apps.child(
+                div()
+                    .id(("fapp", i))
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0 * k))
+                    .px(px(8.0 * k))
+                    .py(px(3.0 * k))
+                    .rounded_lg()
+                    .bg(rgba(p.chip))
+                    .text_color(rgb(p.text))
+                    .text_size(px(11.0 * k))
+                    .child(name.clone())
+                    .child(
+                        div()
+                            .id(("fapp-x", i))
+                            .cursor_pointer()
+                            .text_color(rgb(p.dim))
+                            .child("×")
+                            .on_click(cx.listener(move |t, _, w, cx| {
+                                let name = name.clone();
+                                t.edit(w, cx, |s| s.music_apps.retain(|a| a != &name));
+                            })),
+                    ),
+            );
+        }
+        if s.music_apps.is_empty() {
+            apps = apps.child(div().text_size(px(11.0 * k)).text_color(rgb(p.dim)).child("No apps listed"));
+        }
+        let mut detected = Vec::new();
+        for sess in self.sessions() {
+            if !detected.contains(&sess.app) && !s.music_apps.contains(&sess.app) {
+                detected.push(sess.app);
+            }
+        }
+        let mut add = div().flex().flex_row().flex_wrap().gap(px(5.0 * k));
+        for (i, name) in detected.iter().enumerate() {
+            let name = name.clone();
+            add = add.child(self.chip(("fadd", i), format!("+ {name}"), false, cx, move |t, w, cx| {
+                t.edit(w, cx, |s| {
+                    if !s.music_apps.contains(&name) {
+                        s.music_apps.push(name.clone());
+                    }
+                });
+            }));
+        }
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap(px(8.0 * k))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0 * k))
+                    .child(self.chip("fback", "< Settings", false, cx, |t, _, cx| {
+                        t.filter_page = false;
+                        cx.notify();
+                    }))
+                    .child(div().text_size(px(13.0 * k)).text_color(rgb(p.text)).child("Music players")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(5.0 * k))
+                    .child(self.chip("f-off", "All players", s.music_filter == FilterMode::Off, cx, |t, w, cx| {
+                        t.edit(w, cx, |s| s.music_filter = FilterMode::Off);
+                    }))
+                    .child(self.chip("f-allow", "Only listed", s.music_filter == FilterMode::Allow, cx, |t, w, cx| {
+                        t.edit(w, cx, |s| s.music_filter = FilterMode::Allow);
+                    }))
+                    .child(self.chip("f-block", "All but listed", s.music_filter == FilterMode::Block, cx, |t, w, cx| {
+                        t.edit(w, cx, |s| s.music_filter = FilterMode::Block);
+                    })),
+            )
+            .child(
+                div()
+                    .text_size(px(10.0 * k))
+                    .text_color(rgb(p.dim))
+                    .child(match s.music_filter {
+                        FilterMode::Off => "Every app that reports playback is shown.",
+                        FilterMode::Allow => "Only the listed apps are shown; everything else is ignored.",
+                        FilterMode::Block => "The listed apps are ignored; everything else is shown.",
+                    }),
+            )
+            .child(apps)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0 * k))
+                    .child(div().text_size(px(10.0 * k)).text_color(rgb(p.dim)).child("Add a player:"))
+                    .child(if detected.is_empty() {
+                        div().text_size(px(11.0 * k)).text_color(rgb(p.dim)).child("No other players detected right now").into_any_element()
+                    } else {
+                        add.into_any_element()
+                    }),
+            )
+            .child(
+                self.chip("fdone", "Done", false, cx, |t, _, cx| {
+                    t.filter_page = false;
+                    cx.notify();
+                }),
             )
     }
 
