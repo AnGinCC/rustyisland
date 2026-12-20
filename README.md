@@ -5,8 +5,18 @@ A notch / pill / island for Windows, as a [rustyfiles](https://github.com/gelenm
 It sits at the top of the screen and opens when you hover it. Three things, done well:
 
 - **Notifications**: Windows toasts appear in the island instead of as pop-ups.
-- **Music**: what is playing, with cover art (click it to open the player app), play/pause, previous, next, seek bar with hover time, and volume slider (any app that shows up in Windows' media controls).
+- **Music**: what is playing, with cover art (click it to open the player app), play/pause, previous, next, seek bar with hover time, and volume slider (any app that shows up in Windows' media controls). A player filter in Settings whitelists or blacklists apps.
 - **Clipboard**: a searchable history of copied text and images, with thumbnails and pins. Click an entry to copy it again.
+
+## Screenshots
+
+Closed, flush with the top edge:
+
+![rustyisland notch, closed](docs/img/notch-closed.png)
+
+Open on hover:
+
+![rustyisland island, open](docs/img/notch-open.png)
 
 ## Look
 
@@ -50,10 +60,10 @@ MIT licensed.
 
 ## Status
 
-0.3.3 is experimental: it builds in CI and its logic is unit-tested, but it has not been tested on a live Windows desktop
+0.3.5 is experimental: it builds in CI and its logic is unit-tested, but it has not been tested on a live Windows desktop
 in this release.
 
-New in 0.3.x (0.3.3 fixes startup horizontal alignment, lower corner edge halo/gap, Show Desktop / 3-finger swipe down interference, and volume slider centering; 0.3.2 moved Notch/Pill buttons between Size and Quit and added "Mini player on new song"):
+New in 0.3.x (0.3.5 brings back the music player filter as a dedicated Settings page — whitelist or blacklist apps — and tidies the Settings rows; 0.3.4 made long titles scroll like Spotify's — a hover starts one round trip that carries on without the pointer, rests at the end, comes back at the same speed, and holds still when the pointer returns — and cut the window to exactly the island's shape so no dark line shows under the rim; 0.3.3 fixed startup horizontal alignment, lower corner edge halo/gap, Show Desktop / 3-finger swipe down interference, and volume slider centering; 0.3.2 moved Notch/Pill buttons between Size and Quit and added "Mini player on new song"):
 - Fixed the opaque white background across all themes by opening the overlay window directly without `gpui_component`'s `Root` wrapper.
 - Subclassed the overlay window to be truly frameless (`WM_NCCALCSIZE`), removed DWM border/rounding/shadow artifacts, applied exact rounded region clipping with `client_origin_in_window` offset, and added explicit corner radii on all images/veils.
 - Drove `HyperGlass`, `Acrylic`, `Mica`, and `Mica Alt` through `rf-glass` with distinct optical looks and light/dark theme support (`Solid` detaches glass).
