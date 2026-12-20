@@ -525,7 +525,7 @@ impl IslandView {
         let (mut px_, mut py_) = cursor.map(|(x, y)| (x as f32 / scale, y as f32 / scale)).unwrap_or((-1.0, -1.0));
         if self.settings.monitor == Monitor::FollowPointer
             && self.island.mode() == Mode::Closed
-            && cursor.is_some_and(|c| c.1 <= self.mon_phys.top + 2)
+            && cursor.is_some_and(|c| c.0 < self.mon_phys.left || c.0 >= self.mon_phys.right || c.1 < self.mon_phys.top || c.1 >= self.mon_phys.bottom)
         {
             if self.follow_pointer(cursor.unwrap_or((0, 0))) {
                 changed = true;
@@ -844,7 +844,7 @@ impl IslandView {
     fn follow_pointer(&mut self, cursor: (i32, i32)) -> bool {
         let Some((rect, scale)) = win::window::monitor_at(cursor.0, cursor.1) else { return false };
         let rect = Rect::new(rect.0, rect.1, rect.2, rect.3);
-        if rect == self.mon_phys {
+        if rect == self.mon_phys || cursor.1 > rect.top + 4 {
             return false;
         }
         self.set_monitor(rect, scale);
@@ -1195,7 +1195,7 @@ impl IslandView {
     fn music_body(&self, on_dark_media: bool, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let k = self.layout.scale;
         let text_col = if on_dark_media { 0xf4f4f7 } else { self.pal.text };
-        let dim_col = if on_dark_media { 0xffffffb8 } else { self.pal.dim };
+        let dim_col = if on_dark_media { 0xffffffb8 } else { (self.pal.dim << 8) | 0xff };
         let dim_hex = if on_dark_media { 0xd0d0d8 } else { self.pal.dim };
         let track_col = if on_dark_media { 0xffffff32 } else { self.pal.track };
         let prog_col = if on_dark_media { 0xffffffe8 } else { self.pal.prog };
