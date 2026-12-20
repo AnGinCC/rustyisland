@@ -50,7 +50,11 @@ MIT licensed.
 
 ## Status
 
-0.2.0 is experimental: it builds in CI and its logic is unit-tested, but it has had little time on real PCs.
+0.2.1 is experimental: it builds in CI and its logic is unit-tested, but it has had little time on real PCs.
 New in 0.2: Settings tab in the island, clipboard search, several monitors (follows the pointer), cover art + player
 icon + seek + volume, a mini bar while a song plays, backdrops, hides for maximized windows (optional), single instance
 (starting it again opens Settings), `rustyisland.exe --quit`, log at `%APPDATA%\rustyisland\log.txt`.
+
+0.2.1: moved to the same GPUI stack as rustyfiles and HyperTask. HyperGlass is the real glass engine now, Mica, Mica Alt
+and Acrylic are the system materials (they were all grey before), the window is transparent outside the island (no white box),
+the seek bar no longer steps back, and the cover background is a smooth blur.
