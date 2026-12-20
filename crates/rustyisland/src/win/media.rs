@@ -1,6 +1,7 @@
-//! Music: Windows' media sessions (what shows in the volume flyout): what plays, and play/pause, previous, next.
+//! Music: Windows' media sessions (what shows in the volume flyout): what plays, play/pause, previous, next, seek, volume, and app activation.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -8,8 +9,6 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session, GlobalSystemMediaTransportControlsSessionManager as Manager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
 };
-
-use std::sync::Arc;
 
 use super::image::{self, Raw};
 use super::{Event, Tx};
@@ -25,7 +24,7 @@ pub struct Row {
     pub duration: f64,
     /// When it last started playing, seconds on the thread's clock (see `island_core::media::Session::since`).
     pub since: f64,
-    /// The cover (full size, at most 256 px) and a tiny copy of it that makes a soft background.
+    /// The cover (full size, at most 256 px) and a soft blurred copy of it for the background wash.
     pub cover: Option<Arc<Raw>>,
     pub blur: Option<Arc<Raw>>,
     /// The player's own icon.
@@ -42,6 +41,8 @@ pub enum Cmd {
     Seek(String, f64),
     /// 0 to 1.
     Volume(f32),
+    /// Focus / open the player app.
+    Activate(String),
 }
 
 /// 100 ns units since 1601-01-01, the scale Windows' media timeline uses.
@@ -121,6 +122,30 @@ fn read(mgr: &Manager, clock: &Instant, cache: &mut Cache) -> Vec<Row> {
     rows
 }
 
+/// True when `next` differs meaningfully from `prev` (avoids waking GPUI every second when nothing changed).
+fn rows_changed(prev: &[Row], next: &[Row], elapsed: f64) -> bool {
+    if prev.len() != next.len() {
+        return true;
+    }
+    for (a, b) in prev.iter().zip(next.iter()) {
+        if a.app != b.app
+            || a.title != b.title
+            || a.artist != b.artist
+            || a.playing != b.playing
+            || (a.duration - b.duration).abs() > 0.5
+            || a.cover.as_ref().map(Arc::as_ptr) != b.cover.as_ref().map(Arc::as_ptr)
+            || a.icon.as_ref().map(Arc::as_ptr) != b.icon.as_ref().map(Arc::as_ptr)
+        {
+            return true;
+        }
+        let expected = if a.playing { a.position + elapsed } else { a.position };
+        if (b.position - expected).abs() > 2.5 {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn spawn(tx: Tx) -> mpsc::Sender<Cmd> {
     let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
     std::thread::spawn(move || {
@@ -128,50 +153,81 @@ pub fn spawn(tx: Tx) -> mpsc::Sender<Cmd> {
         let Some(mgr) = Manager::RequestAsync().ok().and_then(|op| op.join().ok()) else { return };
         let clock = Instant::now();
         let mut cache = Cache::default();
+        let mut last_rows: Vec<Row> = Vec::new();
+        let mut last_sent = Instant::now();
+        let mut last_vol: Option<f32> = None;
+        let mut first = true;
         loop {
-            // a command is carried out at once; with none, the sessions are read once a second
+            // a command is carried out at once; with none, the sessions are checked once a second
             let cmd = cmd_rx.recv_timeout(Duration::from_millis(1000));
+            let mut force = first;
             match cmd {
                 Ok(Cmd::Toggle(app)) => {
                     if let Some(s) = find(&mgr, &app) {
                         let _ = s.TryTogglePlayPauseAsync().and_then(|o| o.join());
                     }
+                    force = true;
                 }
                 Ok(Cmd::Next(app)) => {
                     if let Some(s) = find(&mgr, &app) {
                         let _ = s.TrySkipNextAsync().and_then(|o| o.join());
                     }
+                    force = true;
                 }
                 Ok(Cmd::Previous(app)) => {
                     if let Some(s) = find(&mgr, &app) {
                         let _ = s.TrySkipPreviousAsync().and_then(|o| o.join());
                     }
+                    force = true;
                 }
                 Ok(Cmd::Seek(app, secs)) => {
                     if let Some(s) = find(&mgr, &app) {
                         let _ = s.TryChangePlaybackPositionAsync((secs * 10_000_000.0) as i64).and_then(|o| o.join());
                     }
+                    force = true;
                 }
-                Ok(Cmd::Volume(v)) => super::volume::set(v),
+                Ok(Cmd::Volume(v)) => {
+                    super::volume::set(v);
+                    last_vol = Some(v);
+                }
                 Ok(Cmd::Pause(apps)) => {
                     for app in apps {
                         if let Some(s) = find(&mgr, &app) {
                             let _ = s.TryPauseAsync().and_then(|o| o.join());
                         }
                     }
+                    force = true;
+                }
+                Ok(Cmd::Activate(app)) => {
+                    let _ = super::appicon::activate_app(&app);
+                    continue;
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
             }
+            first = false;
             if super::MUSIC_ON.load(std::sync::atomic::Ordering::Relaxed) {
-                if tx.send(Event::Media(read(&mgr, &clock, &mut cache))).is_err() {
+                let rows = read(&mgr, &clock, &mut cache);
+                let elapsed = last_sent.elapsed().as_secs_f64();
+                if force || rows_changed(&last_rows, &rows, elapsed) {
+                    last_rows = rows.clone();
+                    last_sent = Instant::now();
+                    if tx.send(Event::Media(rows)).is_err() {
+                        return;
+                    }
+                }
+            } else if force || !last_rows.is_empty() {
+                last_rows.clear();
+                last_sent = Instant::now();
+                if tx.send(Event::Media(Vec::new())).is_err() {
                     return;
                 }
-            } else if tx.send(Event::Media(Vec::new())).is_err() {
-                return;
             }
             if let Some(v) = super::volume::get() {
-                let _ = tx.send(Event::Volume(v));
+                if last_vol.is_none_or(|prev| (v - prev).abs() > 0.005) {
+                    last_vol = Some(v);
+                    let _ = tx.send(Event::Volume(v));
+                }
             }
         }
     });

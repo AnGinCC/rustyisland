@@ -1,11 +1,12 @@
-//! HyperGlass behind the island's SHAPE (not the whole window): rustyfiles' engine takes a rectangle inside the window and draws
-//! its glass only there, with a soft shadow around it, and changing that rectangle for every frame of an animation is the cheap path
-//! (`rf_glass::GlassOptions::shape`, one constant and one draw, no new picture of the screen behind).
+//! Live glass behind the island's SHAPE for HyperGlass, Acrylic, Mica, and Mica Alt:
+//! rustyfiles' `rf-glass` engine draws inside the island shape using per-backdrop `LookParams` and `GlassEffects`
+//! (never a DWM material that would fill the whole window or turn grey on a non-activating tool window).
 //!
 //! The engine reports from its own thread. The caller looks at [`ShapeGlass::poll`] every 50 ms while it starts and every 500 ms
 //! after, so a glass lost later (a removed graphics device) is noticed.
 
-use rf_glass::{GlassOptions, GlassState, Shadow};
+use island_core::settings::Backdrop;
+use rf_glass::{GlassEffects, GlassOptions, GlassState, LookParams};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Poll {
@@ -21,18 +22,42 @@ pub struct ShapeGlass {
     running: bool,
     failure: Option<String>,
     last: Option<GlassOptions>,
+    last_dark: Option<bool>,
 }
 
 /// The options for a shape: `rect` is x, y, w, h in DEVICE px from the client area's corner, `radius` in device px.
-pub fn options(dark: bool, rect: [f32; 4], radius: f32, shadow: bool, scale: f32) -> GlassOptions {
+/// No engine shadow is drawn so the exact rounded window region never clips a dead shadow margin or steals clicks.
+pub fn options(dark: bool, rect: [f32; 4], radius: f32) -> GlassOptions {
     GlassOptions {
         dark,
-        radius_px: Some(radius),
+        radius_px: Some(radius.max(0.0)),
         cut_corners: true,
         shape: Some(rect),
-        // CSS px, so it follows the monitor's scale like everything else the engine draws
-        shadow: shadow.then(|| Shadow { opacity: 0.30, dy: 4.0, blur: 22.0 }).filter(|_| scale > 0.0),
+        shadow: None,
     }
+}
+
+/// Applies the optical look matching the chosen backdrop (`Solid` detaches glass separately).
+pub fn apply_look(hwnd: isize, backdrop: Backdrop) {
+    if hwnd == 0 || backdrop == Backdrop::Solid {
+        return;
+    }
+    let look = match backdrop {
+        Backdrop::HyperGlass => LookParams::DEFAULT,
+        Backdrop::Acrylic => LookParams { frost: 75.0, tint: 58.0, refraction: 20.0, saturation: 50.0 },
+        Backdrop::Mica => LookParams { frost: 95.0, tint: 82.0, refraction: 0.0, saturation: 55.0 },
+        Backdrop::MicaAlt => LookParams { frost: 90.0, tint: 70.0, refraction: 0.0, saturation: 60.0 },
+        Backdrop::Solid => LookParams::DEFAULT,
+    };
+    rf_glass::set_look(look);
+    rf_glass::set_effects(
+        hwnd,
+        GlassEffects {
+            acrylic: if backdrop == Backdrop::Acrylic { 1.0 } else { 0.0 },
+            rim_edges: [0.0; 4],
+            ..Default::default()
+        },
+    );
 }
 
 impl ShapeGlass {
@@ -52,8 +77,8 @@ impl ShapeGlass {
         self.failure = None;
     }
 
-    /// Attaches the glass. False when it cannot even start (the reason is in `failure()`); the island then draws itself solid.
-    pub fn start(&mut self, hwnd: isize, opts: GlassOptions) -> bool {
+    /// Attaches the glass. False when it cannot even start (the reason is in `failure()`); the island then draws its plain fill.
+    pub fn start(&mut self, hwnd: isize, backdrop: Backdrop, opts: GlassOptions) -> bool {
         self.stop();
         if hwnd == 0 {
             self.failure = Some("the window has no handle".into());
@@ -69,7 +94,30 @@ impl ShapeGlass {
         }
         self.hwnd = hwnd;
         self.last = Some(opts);
+        self.last_dark = Some(opts.dark);
+        apply_look(hwnd, backdrop);
         true
+    }
+
+    /// Changes optical parameters for an already-attached glass window without restarting capture.
+    pub fn set_look(&self, backdrop: Backdrop) {
+        if self.hwnd != 0 {
+            apply_look(self.hwnd, backdrop);
+        }
+    }
+
+    /// Switches dark/light tint on the live glass.
+    pub fn set_dark(&mut self, dark: bool) {
+        if self.hwnd == 0 || self.last_dark == Some(dark) {
+            return;
+        }
+        self.last_dark = Some(dark);
+        rf_glass::set_dark(self.hwnd, dark);
+    }
+
+    /// Sends an empty shape so the engine stops capturing while the island is hidden.
+    pub fn set_hidden(&mut self, dark: bool) {
+        self.update(options(dark, [0.0; 4], 0.0));
     }
 
     /// The shape moved (or the tint changed). Calling it with what is set already costs nothing.
@@ -78,6 +126,7 @@ impl ShapeGlass {
             return;
         }
         self.last = Some(opts);
+        self.last_dark = Some(opts.dark);
         rf_glass::set_options(self.hwnd, opts);
     }
 
@@ -108,6 +157,7 @@ impl ShapeGlass {
         self.hwnd = 0;
         self.running = false;
         self.last = None;
+        self.last_dark = None;
     }
 }
 

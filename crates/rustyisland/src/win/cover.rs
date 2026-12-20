@@ -80,3 +80,21 @@ pub fn current(island_monitor: Option<Rect>) -> Cover {
         })
     }
 }
+
+/// Polls foreground coverage off the UI thread every 350 ms and reports only transitions.
+pub fn spawn(tx: super::Tx, mon: std::sync::Arc<std::sync::Mutex<Rect>>) {
+    std::thread::spawn(move || {
+        let mut last: Option<Cover> = None;
+        loop {
+            let m = *mon.lock().unwrap_or_else(|e| e.into_inner());
+            let c = current(Some(m));
+            if last != Some(c) {
+                last = Some(c);
+                if tx.send(super::Event::Cover(c)).is_err() {
+                    return;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(350));
+        }
+    });
+}

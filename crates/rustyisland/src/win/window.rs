@@ -1,12 +1,64 @@
-//! The island's window: no taskbar button, never takes focus, always on top; and the pointer, read from Windows.
+//! The island's window: frameless overlay subclass, no taskbar button, never takes focus (except during search),
+//! rounded region clipping, topmost management, and monitor/pointer queries.
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui_kit::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::Win32::Foundation::{HWND, POINT};
-use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW,
-    SetWindowPos, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM, LRESULT};
+use windows::Win32::Graphics::Dwm::{
+    DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_EXCLUDED_FROM_PEEK, DWMWA_NCRENDERING_POLICY,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
 };
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, HRGN, MONITOR_DEFAULTTONEAREST,
+    MONITORINFO, MonitorFromPoint, OffsetRgn, RGN_AND, RGN_OR, SetWindowRgn,
+};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CS_DROPSHADOW, CallWindowProcW, DefWindowProcW, GCL_STYLE, GW_HWNDPREV, GWL_EXSTYLE, GWLP_WNDPROC, GetClassLongPtrW,
+    GetCursorPos, GetWindow, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IsWindowVisible, MA_NOACTIVATE, MINMAXINFO,
+    SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+    SetClassLongPtrW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, WM_GETMINMAXINFO, WM_MOUSEACTIVATE, WM_NCCALCSIZE,
+    WM_NCDESTROY, WNDPROC, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOPMOST, WS_EX_TOOLWINDOW,
+};
+
+static FOCUSABLE: AtomicBool = AtomicBool::new(false);
+static PREV_PROCS: Mutex<Vec<(isize, isize)>> = Mutex::new(Vec::new());
+
+fn prev_proc(hwnd: isize) -> Option<isize> {
+    PREV_PROCS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(h, _)| *h == hwnd).map(|(_, p)| *p)
+}
+
+unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        // Frameless: the client area is the entire window (removes the invisible 8px resize frame rf-gpui leaves on PopUp).
+        WM_NCCALCSIZE => return LRESULT(0),
+        // Allow compact shapes below SM_CXMINTRACK / SM_CYMINTRACK.
+        WM_GETMINMAXINFO if lp.0 != 0 => {
+            unsafe {
+                let info = &mut *(lp.0 as *mut MINMAXINFO);
+                info.ptMinTrackSize.x = 1;
+                info.ptMinTrackSize.y = 1;
+            }
+            return LRESULT(0);
+        }
+        // Keep clicks from stealing focus from the foreground app (except while typing in clipboard search).
+        WM_MOUSEACTIVATE if !FOCUSABLE.load(Ordering::Relaxed) => {
+            return LRESULT(MA_NOACTIVATE as isize);
+        }
+        _ => {}
+    }
+    let key = hwnd.0 as isize;
+    let Some(prev) = prev_proc(key) else {
+        return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+    };
+    if msg == WM_NCDESTROY {
+        PREV_PROCS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(h, _)| *h != key);
+    }
+    unsafe { CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(prev), hwnd, msg, wp, lp) }
+}
 
 pub fn hwnd(window: &Window) -> Option<HWND> {
     match HasWindowHandle::window_handle(window).ok()?.as_raw() {
@@ -15,25 +67,72 @@ pub fn hwnd(window: &Window) -> Option<HWND> {
     }
 }
 
-/// Tool window (no taskbar button, not in Alt+Tab), never activated by a click, above everything.
+/// Turns the GPUI window into a frameless, topmost, non-activating tool overlay with no DWM border/rounding/shadow.
 pub fn make_overlay(hwnd: HWND) {
     unsafe {
-        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) as isize);
-        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let new_ex = (ex | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0 | WS_EX_NOACTIVATE.0) & !WS_EX_APPWINDOW.0;
+        if new_ex != ex {
+            // Windows only updates taskbar/Alt+Tab membership when hidden and shown again.
+            let was_visible = IsWindowVisible(hwnd).as_bool();
+            if was_visible {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex as isize);
+            let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            if was_visible {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+        let class_style = GetClassLongPtrW(hwnd, GCL_STYLE);
+        let drop_bit = CS_DROPSHADOW.0 as usize;
+        if class_style & drop_bit != 0 {
+            SetClassLongPtrW(hwnd, GCL_STYLE, (class_style & !drop_bit) as isize);
+        }
+        disable_dwm_frame(hwnd);
+
+        let key = hwnd.0 as isize;
+        if prev_proc(key).is_none() {
+            let old = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, overlay_proc as *const () as usize as isize);
+            if old != 0 {
+                PREV_PROCS.lock().unwrap_or_else(|e| e.into_inner()).push((key, old));
+            }
+        }
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_NOACTIVATE,
+        );
     }
 }
 
-/// While the pointer is not over the island, clicks go through the window to whatever lies below it.
-pub fn set_click_through(hwnd: HWND, through: bool) {
+/// DWM draws no border, rounding, shadow, or Aero Peek outline around the oversized overlay window.
+pub fn disable_dwm_frame(hwnd: HWND) {
     unsafe {
-        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let bit = WS_EX_TRANSPARENT.0 as isize;
-        let new = if through { ex | bit } else { ex & !bit };
-        if new != ex {
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new);
+        let set = |attr, val: u32| {
+            let _ = DwmSetWindowAttribute(hwnd, attr, &val as *const u32 as *const _, size_of::<u32>() as u32);
+        };
+        set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND.0 as u32);
+        set(DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE);
+        set(DWMWA_NCRENDERING_POLICY, DWMNCRP_DISABLED.0 as u32);
+        set(DWMWA_EXCLUDED_FROM_PEEK, 1);
+    }
+}
+
+/// Where the client area's top-left corner sits inside the window rectangle, device px ((0, 0) once frameless).
+pub fn client_origin_in_window(hwnd: HWND) -> (i32, i32) {
+    let mut wr = RECT::default();
+    let mut pt = POINT::default();
+    unsafe {
+        if GetWindowRect(hwnd, &mut wr).is_err() || !ClientToScreen(hwnd, &mut pt).as_bool() {
+            return (0, 0);
         }
     }
+    (pt.x - wr.left, pt.y - wr.top)
 }
 
 /// The pointer in physical screen pixels.
@@ -43,20 +142,15 @@ pub fn cursor() -> Option<(i32, i32)> {
     Some((p.x, p.y))
 }
 
-use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, HRGN, RGN_AND, RGN_OR};
-use windows::Win32::Graphics::Gdi::SetWindowRgn;
-use windows::Win32::UI::WindowsAndMessaging::{SWP_NOZORDER, SetForegroundWindow};
-
-/// Clips the window to the island's shape: whatever the window holds outside it (transparent margin, a backdrop that would
-/// otherwise fill the whole window, a stray white frame) is simply not there. Physical px, window coordinates.
-/// `top` and `bottom` are the corner radii.
+/// Clips the window to the island's exact rounded shape (physical px, client coordinates).
+/// Uses `bRedraw = false` so setting the region never forces synchronous GDI repaints while animating or typing.
 pub fn set_region(hwnd: HWND, x0: i32, y0: i32, x1: i32, y1: i32, top: i32, bottom: i32) {
     unsafe {
+        let w = (x1 - x0).max(1);
         let h = (y1 - y0).max(1);
         let mid = y0 + h / 2;
-        let cap = |r: i32| r.clamp(0, h / 2).min((x1 - x0) / 2);
+        let cap = |r: i32| r.clamp(0, h / 2).min(w / 2);
         let (top, bottom) = (cap(top), cap(bottom));
-        // the upper half with the top radius, the lower half with the bottom radius
         let part = |radius: i32, ya: i32, yb: i32| -> HRGN {
             let round = if radius > 0 {
                 CreateRoundRectRgn(x0, y0, x1 + 1, y1 + 1, radius * 2, radius * 2)
@@ -72,35 +166,70 @@ pub fn set_region(hwnd: HWND, x0: i32, y0: i32, x1: i32, y1: i32, top: i32, bott
         let lower = part(bottom, mid, y1);
         let _ = CombineRgn(Some(upper), Some(upper), Some(lower), RGN_OR);
         let _ = DeleteObject(lower.into());
-        // the window owns the region from here on
-        SetWindowRgn(hwnd, Some(upper), true);
+        let (dx, dy) = client_origin_in_window(hwnd);
+        if dx != 0 || dy != 0 {
+            let _ = OffsetRgn(upper, dx, dy);
+        }
+        // the window owns the region on success
+        if SetWindowRgn(hwnd, Some(upper), false) == 0 {
+            let _ = DeleteObject(upper.into());
+        }
     }
 }
 
-/// Nothing of the window is shown (a full-screen program is in front).
+/// Nothing of the window is shown (hidden in full screen or maximized).
 pub fn clear_region(hwnd: HWND) {
     unsafe {
         let empty = CreateRectRgn(0, 0, 0, 0);
-        SetWindowRgn(hwnd, Some(empty), true);
+        if SetWindowRgn(hwnd, Some(empty), false) == 0 {
+            let _ = DeleteObject(empty.into());
+        }
     }
 }
 
 /// Moves and sizes the window, in physical px.
 pub fn place(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
     unsafe {
-        let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     }
 }
 
-/// Another program's window can take the top of the stack (a maximized one, a menu): say it again now and then.
+/// Raises the window to topmost unconditionally (used on reveal, open, and monitor changes).
+pub fn force_topmost(hwnd: HWND) {
+    unsafe {
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
+}
+
+/// Raises the window only if a visible non-empty window is currently above it in the z-order (avoids pointless 1 Hz DWM churn).
 pub fn keep_on_top(hwnd: HWND) {
     unsafe {
-        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        let mut cur = hwnd;
+        let mut covered = false;
+        for _ in 0..64 {
+            match GetWindow(cur, GW_HWNDPREV) {
+                Ok(prev) if !prev.0.is_null() => {
+                    if IsWindowVisible(prev).as_bool() {
+                        let mut r = RECT::default();
+                        if GetWindowRect(prev, &mut r).is_ok() && r.right > r.left && r.bottom > r.top {
+                            covered = true;
+                            break;
+                        }
+                    }
+                    cur = prev;
+                }
+                _ => break,
+            }
+        }
+        if covered {
+            force_topmost(hwnd);
+        }
     }
 }
 
 /// The island takes keyboard focus while a text field is in use (the clipboard search), and gives it back after.
 pub fn set_focusable(hwnd: HWND, focusable: bool) {
+    FOCUSABLE.store(focusable, Ordering::Relaxed);
     unsafe {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let bit = WS_EX_NOACTIVATE.0 as isize;
@@ -114,15 +243,10 @@ pub fn set_focusable(hwnd: HWND, focusable: bool) {
     }
 }
 
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint};
-use windows::Win32::Foundation::{POINT as Pt, RECT};
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
-
 /// The monitor under a point (physical px): its rectangle and its scale (1.0 = 96 dpi).
 pub fn monitor_at(x: i32, y: i32) -> Option<((i32, i32, i32, i32), f32)> {
     unsafe {
-        let mon = MonitorFromPoint(Pt { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         if !GetMonitorInfoW(mon, &mut mi).as_bool() {
             return None;
@@ -140,3 +264,5 @@ pub fn placement(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
     unsafe { GetWindowRect(hwnd, &mut r).ok()? };
     Some((r.left, r.top, r.right - r.left, r.bottom - r.top))
 }
+
+use windows::Win32::UI::WindowsAndMessaging::ShowWindow;
