@@ -87,7 +87,7 @@ impl ShapeGlass {
         }
         match rf_glass::state(self.hwnd) {
             GlassState::Failed(why) => {
-                log::warn!("HyperGlass gave up on the island, it is drawn solid: {why}");
+                crate::win::log::log(&format!("HyperGlass gave up on the island, it is drawn solid: {why}"));
                 self.stop();
                 self.failure = Some(why);
                 Poll::Failed
