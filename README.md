@@ -65,3 +65,7 @@ New in 0.3.x (0.3.3 fixes startup horizontal alignment, lower corner edge halo/g
 - Reduced frame drops while typing in other apps (async `SetWindowRgn` with `bRedraw = false`, empty `rf-glass` shape when hidden, smart z-order check, background cover-watch thread, diffed media/volume events, adaptive 8 ms / 32 ms polling).
 - Added `Close with rustyfiles` (`--quit-with`) and brief mini bar flash on song change.
 - Log file: `%APPDATA%\rustyisland\log.txt`.
+
+0.3.4: long titles scroll like Spotify's (a hover starts one round trip that carries on without the pointer, rests at the end,
+comes back at the same speed, and holds still when the pointer returns); the window is cut to exactly the island's shape, so
+no dark line shows under the rim.
