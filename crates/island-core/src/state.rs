@@ -137,7 +137,11 @@ impl Island {
     }
 
     pub fn target(&self) -> Target {
-        Target { visible: self.visible(), open: self.mode == Mode::Open, peek: self.mode == Mode::Peek }
+        Target {
+            visible: self.visible(),
+            open: self.mode == Mode::Open,
+            peek: self.mode == Mode::Peek,
+        }
     }
 
     /// The pointer moved onto (`true`) or off (`false`) the island: the wake strip while closed, the whole shape while open.
@@ -219,7 +223,11 @@ impl Island {
             return;
         }
         self.pinned = !self.pinned;
-        self.leave_since = if !self.pinned && !self.pointer_inside { Some(now) } else { None };
+        self.leave_since = if !self.pinned && !self.pointer_inside {
+            Some(now)
+        } else {
+            None
+        };
         // unpinned into a hidden state (full screen, maximized): nothing is due any more
         if !self.visible() {
             self.close();
@@ -232,10 +240,10 @@ impl Island {
 
     /// Keeps the selected tab among those switched on (a tab turned off in Settings while selected).
     pub fn set_available(&mut self, tabs: &[Tab]) {
-        if let Some(first) = tabs.first() {
-            if !tabs.contains(&self.tab) {
-                self.tab = *first;
-            }
+        if let Some(first) = tabs.first()
+            && !tabs.contains(&self.tab)
+        {
+            self.tab = *first;
         }
     }
 
@@ -290,15 +298,18 @@ impl Island {
         if !self.visible() {
             return;
         }
-        if let Some(t) = self.hover_since {
-            if self.mode != Mode::Open && now >= t + self.timing.hover_delay {
-                self.open();
-            }
+        if let Some(t) = self.hover_since
+            && self.mode != Mode::Open
+            && now >= t + self.timing.hover_delay
+        {
+            self.open();
         }
-        if let Some(t) = self.leave_since {
-            if self.mode == Mode::Open && !self.pinned && now >= t + self.timing.close_delay {
-                self.close();
-            }
+        if let Some(t) = self.leave_since
+            && self.mode == Mode::Open
+            && !self.pinned
+            && now >= t + self.timing.close_delay
+        {
+            self.close();
         }
         if let Some(t) = self.peek_until {
             // a pointer resting on a peek keeps it up (and is about to open it)
@@ -322,7 +333,10 @@ impl Island {
         if let (Some(t), true) = (self.leave_since, self.mode == Mode::Open && !self.pinned) {
             offer(t + self.timing.close_delay);
         }
-        if let (Some(t), true) = (self.peek_until, self.mode == Mode::Peek && !self.pointer_inside) {
+        if let (Some(t), true) = (
+            self.peek_until,
+            self.mode == Mode::Peek && !self.pointer_inside,
+        ) {
             offer(t);
         }
         next
@@ -361,14 +375,20 @@ mod tests {
 
     #[test]
     fn zero_delay_opens_at_once() {
-        let mut i = Island::new(Timing { hover_delay: 0.0, ..Timing::default() });
+        let mut i = Island::new(Timing {
+            hover_delay: 0.0,
+            ..Timing::default()
+        });
         i.pointer(3.0, true);
         assert_eq!(i.mode(), Mode::Open);
     }
 
     #[test]
     fn hover_off_means_click_only() {
-        let mut i = Island::new(Timing { open_on_hover: false, ..Timing::default() });
+        let mut i = Island::new(Timing {
+            open_on_hover: false,
+            ..Timing::default()
+        });
         i.pointer(0.0, true);
         i.tick(5.0);
         assert_eq!(i.mode(), Mode::Closed);
@@ -437,7 +457,11 @@ mod tests {
         i.notification(0.0);
         i.pointer(4.0, true);
         i.tick(9.0);
-        assert_ne!(i.mode(), Mode::Closed, "a resting pointer keeps the peek up");
+        assert_ne!(
+            i.mode(),
+            Mode::Closed,
+            "a resting pointer keeps the peek up"
+        );
         assert_eq!(i.mode(), Mode::Open);
         assert_eq!(i.tab(), Tab::Notifications);
     }
@@ -464,7 +488,10 @@ mod tests {
 
     #[test]
     fn the_wake_strip_reveals_a_hidden_island_and_leaving_hides_it_again() {
-        let mut i = Island::new(Timing { hide_on_maximized: true, ..Timing::default() });
+        let mut i = Island::new(Timing {
+            hide_on_maximized: true,
+            ..Timing::default()
+        });
         i.maximized(true);
         assert!(!i.visible());
         i.pointer(1.0, true);
@@ -475,14 +502,21 @@ mod tests {
         i.pointer(3.0, false);
         assert!(!i.visible());
         assert!(!i.revealed());
-        assert_eq!(i.mode(), Mode::Closed, "leaving closes it at once while hidden");
+        assert_eq!(
+            i.mode(),
+            Mode::Closed,
+            "leaving closes it at once while hidden"
+        );
         i.maximized(false);
         assert!(i.visible());
     }
 
     #[test]
     fn hidden_without_the_pointer_still_ignores_click_and_pin() {
-        let mut i = Island::new(Timing { hide_on_fullscreen: true, ..Timing::default() });
+        let mut i = Island::new(Timing {
+            hide_on_fullscreen: true,
+            ..Timing::default()
+        });
         i.fullscreen(true);
         i.click(1.0);
         i.toggle_pin(1.5);
@@ -520,7 +554,10 @@ mod tests {
 
     #[test]
     fn always_hide_hides_at_rest_reveals_on_hover_and_peeks_on_notification() {
-        let mut i = Island::new(Timing { always_hide: true, ..Timing::default() });
+        let mut i = Island::new(Timing {
+            always_hide: true,
+            ..Timing::default()
+        });
         assert!(!i.visible());
         assert!(i.hidden_soft());
         assert!(!i.hidden_by_fullscreen());
@@ -550,7 +587,10 @@ mod tests {
         i.tick(0.2);
         assert_eq!(i.mode(), Mode::Open);
 
-        i.set_timing(Timing { always_hide: true, ..Timing::default() });
+        i.set_timing(Timing {
+            always_hide: true,
+            ..Timing::default()
+        });
         assert!(i.visible());
         assert_eq!(i.mode(), Mode::Open);
 
@@ -561,7 +601,10 @@ mod tests {
 
     #[test]
     fn reveal_and_open_works_while_always_hidden_and_close_hides_again() {
-        let mut i = Island::new(Timing { always_hide: true, ..Timing::default() });
+        let mut i = Island::new(Timing {
+            always_hide: true,
+            ..Timing::default()
+        });
         assert!(!i.visible());
 
         i.reveal_and_open();
@@ -580,11 +623,17 @@ mod tests {
         i.pointer(0.0, true);
         i.toggle_pin(0.5);
         i.fullscreen(true);
-        assert!(i.visible(), "pinned stays on top of the full-screen program");
+        assert!(
+            i.visible(),
+            "pinned stays on top of the full-screen program"
+        );
         assert_eq!(i.mode(), Mode::Open);
         assert!(i.pinned());
         i.toggle_pin(1.0);
-        assert!(!i.visible(), "unpinned while still hidden: it goes away at once");
+        assert!(
+            !i.visible(),
+            "unpinned while still hidden: it goes away at once"
+        );
         assert_eq!(i.mode(), Mode::Closed);
     }
 
@@ -592,8 +641,14 @@ mod tests {
     fn maximized_hides_only_when_asked_to() {
         let mut i = island();
         i.maximized(true);
-        assert!(i.visible(), "off by default: a maximized window leaves the island alone");
-        let mut i = Island::new(Timing { hide_on_maximized: true, ..Timing::default() });
+        assert!(
+            i.visible(),
+            "off by default: a maximized window leaves the island alone"
+        );
+        let mut i = Island::new(Timing {
+            hide_on_maximized: true,
+            ..Timing::default()
+        });
         i.click(0.0);
         i.maximized(true);
         assert!(!i.visible());
@@ -604,7 +659,10 @@ mod tests {
 
     #[test]
     fn full_screen_is_ignored_when_the_setting_is_off() {
-        let mut i = Island::new(Timing { hide_on_fullscreen: false, ..Timing::default() });
+        let mut i = Island::new(Timing {
+            hide_on_fullscreen: false,
+            ..Timing::default()
+        });
         i.fullscreen(true);
         assert!(i.visible());
     }
@@ -656,6 +714,10 @@ mod tests {
         let mut i = island();
         i.pointer(0.0, true);
         i.pointer(0.1, true);
-        assert_eq!(i.next_deadline(), Some(0.18), "the rest started at the first move in");
+        assert_eq!(
+            i.next_deadline(),
+            Some(0.18),
+            "the rest started at the first move in"
+        );
     }
 }

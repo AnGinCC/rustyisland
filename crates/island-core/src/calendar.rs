@@ -20,7 +20,10 @@ pub struct CalTime {
 
 impl CalTime {
     pub fn new(hour: u8, minute: u8) -> Self {
-        Self { hour: hour.min(23), minute: minute.min(59) }
+        Self {
+            hour: hour.min(23),
+            minute: minute.min(59),
+        }
     }
 
     pub fn total_minutes(self) -> i32 {
@@ -66,7 +69,11 @@ pub fn civil_from_days(z: i64) -> CalDate {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + i64::from(m <= 2);
-    CalDate { year: year as i32, month: m as u8, day: d as u8 }
+    CalDate {
+        year: year as i32,
+        month: m as u8,
+        day: d as u8,
+    }
 }
 
 impl CalDate {
@@ -88,7 +95,8 @@ impl CalDate {
     }
 
     pub fn add_months(self, n: i32) -> Self {
-        let total = i64::from(self.year) * 12 + i64::from(self.month.saturating_sub(1)) + i64::from(n);
+        let total =
+            i64::from(self.year) * 12 + i64::from(self.month.saturating_sub(1)) + i64::from(n);
         let year = total.div_euclid(12) as i32;
         let month = total.rem_euclid(12) as u8 + 1;
         let day = self.day.min(days_in_month(year, month).max(1));
@@ -122,10 +130,15 @@ impl When {
             When::Day(d) => (d, None),
             When::Local(d, t) => (d, Some(t)),
             When::Utc(d, t) => {
-                let total = d.to_epoch_days() * 1440 + i64::from(t.total_minutes()) + i64::from(utc_offset_mins);
+                let total = d.to_epoch_days() * 1440
+                    + i64::from(t.total_minutes())
+                    + i64::from(utc_offset_mins);
                 let day = civil_from_days(total.div_euclid(1440));
                 let mins = total.rem_euclid(1440) as i32;
-                (day, Some(CalTime::new((mins / 60) as u8, (mins % 60) as u8)))
+                (
+                    day,
+                    Some(CalTime::new((mins / 60) as u8, (mins % 60) as u8)),
+                )
             }
         }
     }
@@ -231,10 +244,10 @@ impl Draft {
     }
 
     fn take_alarm_prop(&mut self, name: &str, value: &str) {
-        if name == "TRIGGER" {
-            if let Some(mins) = parse_alarm_trigger_mins(value) {
-                self.reminder_mins = Some(self.reminder_mins.map_or(mins, |prev| prev.max(mins)));
-            }
+        if name == "TRIGGER"
+            && let Some(mins) = parse_alarm_trigger_mins(value)
+        {
+            self.reminder_mins = Some(self.reminder_mins.map_or(mins, |prev| prev.max(mins)));
         }
     }
 }
@@ -251,7 +264,9 @@ pub fn parse_ics(text: &str) -> Vec<CalEvent> {
     let mut alarm_depth = 0u32;
 
     for line in unfold(body) {
-        let Some((name, params, value)) = split_property(&line) else { continue };
+        let Some((name, params, value)) = split_property(&line) else {
+            continue;
+        };
         match (name.as_str(), cur.as_mut()) {
             ("BEGIN", None) if value.eq_ignore_ascii_case("VEVENT") => {
                 cur = Some(Draft::default());
@@ -277,7 +292,9 @@ pub fn parse_ics(text: &str) -> Vec<CalEvent> {
                 if let Some(start) = d.start {
                     let end = match (d.end, start, d.duration_days) {
                         (Some(e), _, _) => Some(e),
-                        (None, When::Day(s), Some(days)) if days > 0 => Some(When::Day(s.add_days(days))),
+                        (None, When::Day(s), Some(days)) if days > 0 => {
+                            Some(When::Day(s.add_days(days)))
+                        }
                         _ => None,
                     };
                     events.push(CalEvent {
@@ -287,7 +304,11 @@ pub fn parse_ics(text: &str) -> Vec<CalEvent> {
                         start,
                         end,
                         duration_mins: d.duration_mins,
-                        rule: if d.recurrence_id.is_some() { None } else { d.rule },
+                        rule: if d.recurrence_id.is_some() {
+                            None
+                        } else {
+                            d.rule
+                        },
                         except: d.except,
                         reminder_mins: d.reminder_mins,
                     });
@@ -315,7 +336,12 @@ pub fn parse_ics(text: &str) -> Vec<CalEvent> {
 }
 
 /// Expands events falling within `from..=to` in local time (`utc_offset_mins = local - UTC`).
-pub fn expand_occurrences(events: &[CalEvent], from: CalDate, to: CalDate, utc_offset_mins: i32) -> Vec<CalOccurrence> {
+pub fn expand_occurrences(
+    events: &[CalEvent],
+    from: CalDate,
+    to: CalDate,
+    utc_offset_mins: i32,
+) -> Vec<CalOccurrence> {
     let mut out = Vec::new();
     for e in events {
         let (first_day, start_time) = e.start.local(utc_offset_mins);
@@ -360,7 +386,11 @@ pub fn expand_occurrences(events: &[CalEvent], from: CalDate, to: CalDate, utc_o
         match &e.rule {
             None => push(first_day),
             Some(r) => {
-                let except: Vec<CalDate> = e.except.iter().map(|w| w.local(utc_offset_mins).0).collect();
+                let except: Vec<CalDate> = e
+                    .except
+                    .iter()
+                    .map(|w| w.local(utc_offset_mins).0)
+                    .collect();
                 let until = r.until.map(|u| u.local(utc_offset_mins).0);
                 for start_day in rule_starts(first_day, r, until, to) {
                     if !except.contains(&start_day) && start_day.add_days(span - 1) >= from {
@@ -383,10 +413,12 @@ pub fn merge_feeds(lists: Vec<Vec<CalOccurrence>>) -> Vec<CalOccurrence> {
             let key = (o.day, o.start, o.summary.clone(), o.location.clone());
             if index.insert(key) {
                 out.push(o);
-            } else if let Some(existing) = out
-                .iter_mut()
-                .find(|x| x.day == o.day && x.start == o.start && x.summary == o.summary && x.location == o.location)
-            {
+            } else if let Some(existing) = out.iter_mut().find(|x| {
+                x.day == o.day
+                    && x.start == o.start
+                    && x.summary == o.summary
+                    && x.location == o.location
+            }) {
                 existing.reminder_mins = match (existing.reminder_mins, o.reminder_mins) {
                     (Some(a), Some(b)) => Some(a.max(b)),
                     (Some(a), None) => Some(a),
@@ -404,11 +436,23 @@ pub fn merge_feeds(lists: Vec<Vec<CalOccurrence>>) -> Vec<CalOccurrence> {
 }
 
 fn sort_occurrences(list: &mut [CalOccurrence]) {
-    list.sort_by(|a, b| (a.day, a.start.is_some(), a.start, &a.summary).cmp(&(b.day, b.start.is_some(), b.start, &b.summary)));
+    list.sort_by(|a, b| {
+        (a.day, a.start.is_some(), a.start, &a.summary).cmp(&(
+            b.day,
+            b.start.is_some(),
+            b.start,
+            &b.summary,
+        ))
+    });
 }
 
 /// Selects the soonest timed event whose reminder window has started (including midnight rollover) and hasn't ended yet.
-pub fn upcoming_reminder(occs: &[CalOccurrence], today: CalDate, now: CalTime, default_lead_mins: u32) -> Option<UpcomingEvent> {
+pub fn upcoming_reminder(
+    occs: &[CalOccurrence],
+    today: CalDate,
+    now: CalTime,
+    default_lead_mins: u32,
+) -> Option<UpcomingEvent> {
     let tomorrow = today.add_days(1);
     let now_mins = now.total_minutes();
     let mut best: Option<UpcomingEvent> = None;
@@ -420,7 +464,10 @@ pub fn upcoming_reminder(occs: &[CalOccurrence], today: CalDate, now: CalTime, d
         let Some(start) = occ.start else { continue };
         let day_offset = occ.day.days_since(today) as i32 * 1440;
         let delta_start = day_offset + start.total_minutes() - now_mins;
-        let lead = occ.reminder_mins.unwrap_or(default_lead_mins).min(MAX_REMINDER_MINS) as i32;
+        let lead = occ
+            .reminder_mins
+            .unwrap_or(default_lead_mins)
+            .min(MAX_REMINDER_MINS) as i32;
         let duration_mins = match occ.end {
             Some(end) if end > start => (end.total_minutes() - start.total_minutes()).max(15),
             _ => 15,
@@ -432,7 +479,10 @@ pub fn upcoming_reminder(occs: &[CalOccurrence], today: CalDate, now: CalTime, d
                 minutes_until: delta_start,
                 in_progress: delta_start <= 0,
             };
-            if best.as_ref().is_none_or(|b| cand.minutes_until < b.minutes_until) {
+            if best
+                .as_ref()
+                .is_none_or(|b| cand.minutes_until < b.minutes_until)
+            {
                 best = Some(cand);
             }
         }
@@ -521,7 +571,11 @@ fn split_property(line: &str) -> Option<(String, String, String)> {
     })?;
     let (head, value) = (&line[..colon.0], &line[colon.0 + 1..]);
     let (name, params) = head.split_once(';').unwrap_or((head, ""));
-    Some((name.trim().to_ascii_uppercase(), params.to_string(), value.trim().to_string()))
+    Some((
+        name.trim().to_ascii_uppercase(),
+        params.to_string(),
+        value.trim().to_string(),
+    ))
 }
 
 fn unescape(v: &str) -> String {
@@ -573,7 +627,11 @@ fn parse_when(params: &str, value: &str) -> Option<When> {
         return None;
     }
     let time = CalTime::new(h, min);
-    Some(if utc { When::Utc(date, time) } else { When::Local(date, time) })
+    Some(if utc {
+        When::Utc(date, time)
+    } else {
+        When::Local(date, time)
+    })
 }
 
 /// Parses an ISO 8601 duration like `P3D`, `P1W`, `PT1H30M`, `PT15M`, returning `(whole_days, timed_minutes)`.
@@ -682,7 +740,13 @@ fn parse_rule(v: &str) -> Option<Rule> {
             _ => {}
         }
     }
-    Some(Rule { freq: freq?, interval, count, until, by_day })
+    Some(Rule {
+        freq: freq?,
+        interval,
+        count,
+        until,
+        by_day,
+    })
 }
 
 #[cfg(test)]
@@ -740,7 +804,11 @@ mod tests {
         assert_eq!(occs[0].location, "Room 4");
         assert_eq!(occs[0].start, Some(CalTime::new(15, 0)));
         assert_eq!(occs[0].end, Some(CalTime::new(16, 0)));
-        assert_eq!(occs[0].reminder_mins, Some(90), "keeps earliest VALARM trigger");
+        assert_eq!(
+            occs[0].reminder_mins,
+            Some(90),
+            "keeps earliest VALARM trigger"
+        );
     }
 
     #[test]
@@ -770,8 +838,10 @@ END:VEVENT
 END:VCALENDAR";
         let events = parse_ics(ics);
         let occs = expand_occurrences(&events, d(2026, 12, 14), d(2026, 12, 25), 0);
-        let summaries: Vec<(&str, CalDate, Option<CalTime>)> =
-            occs.iter().map(|o| (o.summary.as_str(), o.day, o.start)).collect();
+        let summaries: Vec<(&str, CalDate, Option<CalTime>)> = occs
+            .iter()
+            .map(|o| (o.summary.as_str(), o.day, o.start))
+            .collect();
         assert_eq!(
             summaries,
             vec![
@@ -811,7 +881,10 @@ END:VCALENDAR";
             },
         ];
         // Too early
-        assert_eq!(upcoming_reminder(&occs, d(2026, 12, 20), CalTime::new(13, 39), 10), None);
+        assert_eq!(
+            upcoming_reminder(&occs, d(2026, 12, 20), CalTime::new(13, 39), 10),
+            None
+        );
         // Right at reminder time (20m before)
         let u = upcoming_reminder(&occs, d(2026, 12, 20), CalTime::new(13, 40), 10).unwrap();
         assert_eq!(u.summary, "Call");
@@ -822,7 +895,10 @@ END:VCALENDAR";
         assert!(u2.in_progress);
         assert_eq!(u2.minutes_until, -15);
         // After event ends
-        assert_eq!(upcoming_reminder(&occs, d(2026, 12, 20), CalTime::new(14, 31), 10), None);
+        assert_eq!(
+            upcoming_reminder(&occs, d(2026, 12, 20), CalTime::new(14, 31), 10),
+            None
+        );
         // Midnight rollover for 00:05 event at 23:52
         let u3 = upcoming_reminder(&occs, d(2026, 12, 20), CalTime::new(23, 52), 10).unwrap();
         assert_eq!(u3.summary, "Deploy");

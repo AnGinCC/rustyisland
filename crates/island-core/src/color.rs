@@ -8,7 +8,11 @@ fn rgb_to_hsl(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
     if d < 1e-5 {
         return (0.0, 0.0, l);
     }
-    let s = if l > 0.5 { d / (2.0 - max - min) } else { d / (max + min) };
+    let s = if l > 0.5 {
+        d / (2.0 - max - min)
+    } else {
+        d / (max + min)
+    };
     let mut h = if (max - r).abs() < 1e-5 {
         (g - b) / d + if g < b { 6.0 } else { 0.0 }
     } else if (max - g).abs() < 1e-5 {
@@ -28,7 +32,11 @@ fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (u8, u8, u8) {
         let v = (l * 255.0).round().clamp(0.0, 255.0) as u8;
         return (v, v, v);
     }
-    let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
+    let q = if l < 0.5 {
+        l * (1.0 + s)
+    } else {
+        l + s - l * s
+    };
     let p = 2.0 * l - q;
     let chan = |t: f32| {
         let t = t.rem_euclid(1.0);
@@ -69,11 +77,16 @@ pub fn accent_from_rgba(w: u32, h: u32, rgba: &[u8]) -> Option<u32> {
     let mut all_b = 0.0f32;
 
     let n = (w as usize) * (h as usize);
+    #[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
     for px in rgba[..n * 4].chunks_exact(4) {
         if px[3] < 128 {
             continue;
         }
-        let (r, g, b) = (px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0);
+        let (r, g, b) = (
+            px[0] as f32 / 255.0,
+            px[1] as f32 / 255.0,
+            px[2] as f32 / 255.0,
+        );
         let (hue, sat, lum) = rgb_to_hsl(r, g, b);
         if lum < 0.12 || lum > 0.94 {
             continue;
@@ -184,21 +197,42 @@ mod tests {
     #[test]
     fn warm_orange_and_purple_covers_extract_matching_luminous_hues() {
         let orange = accent_from_rgba(8, 8, &solid_rgba(8, 8, 200, 100, 40)).unwrap();
-        let (or, og, ob) = ((orange >> 16) as u8, ((orange >> 8) & 0xff) as u8, (orange & 0xff) as u8);
-        assert!(or > og && og > ob, "warm orange expected, got #{orange:06x}");
+        let (or, og, ob) = (
+            (orange >> 16) as u8,
+            ((orange >> 8) & 0xff) as u8,
+            (orange & 0xff) as u8,
+        );
+        assert!(
+            or > og && og > ob,
+            "warm orange expected, got #{orange:06x}"
+        );
         let (_, os, ol) = rgb_to_hsl(or as f32 / 255.0, og as f32 / 255.0, ob as f32 / 255.0);
-        assert!(ol >= 0.65 && ol <= 0.85, "luminous lightness expected: {ol}");
-        assert!(os >= 0.30 && os <= 0.80, "clamped saturation expected: {os}");
+        assert!(
+            (0.65..=0.85).contains(&ol),
+            "luminous lightness expected: {ol}"
+        );
+        assert!(
+            (0.30..=0.80).contains(&os),
+            "clamped saturation expected: {os}"
+        );
 
         let purple = accent_from_rgba(8, 8, &solid_rgba(8, 8, 140, 40, 200)).unwrap();
-        let (pr, pg, pb) = ((purple >> 16) as u8, ((purple >> 8) & 0xff) as u8, (purple & 0xff) as u8);
+        let (pr, pg, pb) = (
+            (purple >> 16) as u8,
+            ((purple >> 8) & 0xff) as u8,
+            (purple & 0xff) as u8,
+        );
         assert!(pb > pg && pr > pg, "purple expected, got #{purple:06x}");
     }
 
     #[test]
     fn muted_beige_cover_still_yields_warm_tint() {
         let beige = accent_from_rgba(8, 8, &solid_rgba(8, 8, 150, 128, 108)).unwrap();
-        let (r, g, b) = ((beige >> 16) as u8, ((beige >> 8) & 0xff) as u8, (beige & 0xff) as u8);
+        let (r, g, b) = (
+            (beige >> 16) as u8,
+            ((beige >> 8) & 0xff) as u8,
+            (beige & 0xff) as u8,
+        );
         assert!(r > b, "muted warm beige should stay warm: #{beige:06x}");
         assert!(g > b, "#{beige:06x}");
     }
