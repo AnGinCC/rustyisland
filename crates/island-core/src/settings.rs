@@ -53,6 +53,27 @@ pub enum IdleNotch {
     Date,
 }
 
+/// What the Timer tab shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TimerView {
+    #[default]
+    Timer,
+    Stopwatch,
+    Clock,
+}
+
+/// How the clipboard tab lists its entries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClipLayout {
+    /// One compact line per entry.
+    #[default]
+    List,
+    /// A card per entry with a longer preview.
+    Card,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -79,6 +100,9 @@ pub struct Settings {
     pub hide_on_maximized: bool,
     /// Keeps the closed island hidden until you hover the top wake strip (notifications, OSD, and new-song flashes still show).
     pub always_hide: bool,
+    /// Keeps the closed island on screen even over full-screen programs and maximized windows (the opposite of the two hide
+    /// switches and of "Always hide", which it overrides).
+    pub always_show: bool,
     /// Legacy setting retained for backward-compatible TOML deserialization (tabs are always shown).
     #[serde(default = "default_true", skip_serializing)]
     pub notifications: bool,
@@ -91,6 +115,12 @@ pub struct Settings {
     pub music_blur: bool,
     /// What the closed notch displays when idle (no music, timer, upcoming event, or OSD).
     pub idle_notch: IdleNotch,
+    /// The widgets the idle notch shows side by side (Date + Time + Battery, ...). Empty: falls back to `idle_notch`.
+    pub idle_widgets: Vec<IdleNotch>,
+    /// The Timer tab's current view (Timer, Stopwatch or Clock).
+    pub timer_view: TimerView,
+    /// Clipboard entries as one-line rows or as cards.
+    pub clip_layout: ClipLayout,
     /// When a player starts (a video in the browser, say), the others that were playing are paused.
     pub music_pause_others: bool,
     /// Briefly shows the mini player when the song changes while paused or hidden by a maximized window (never over full screen).
@@ -127,11 +157,15 @@ impl Default for Settings {
             hide_on_fullscreen: true,
             hide_on_maximized: false,
             always_hide: false,
+            always_show: false,
             notifications: true,
             notification_seconds: 5,
             music: true,
             music_blur: true,
             idle_notch: IdleNotch::Empty,
+            idle_widgets: Vec::new(),
+            timer_view: TimerView::Timer,
+            clip_layout: ClipLayout::List,
             music_pause_others: false,
             mini_on_change: true,
             music_filter: FilterMode::Off,
@@ -155,7 +189,32 @@ impl Settings {
         self.close_delay_ms = self.close_delay_ms.min(3000);
         self.notification_seconds = self.notification_seconds.clamp(2, 15);
         self.clipboard_max = self.clipboard_max.clamp(10, 500);
+        if self.always_show {
+            self.always_hide = false;
+        }
+        self.idle_widgets.retain(|w| *w != IdleNotch::Empty);
+        let mut seen = Vec::new();
+        self.idle_widgets.retain(|w| {
+            let new = !seen.contains(w);
+            seen.push(*w);
+            new
+        });
+        if self.idle_widgets.is_empty() && self.idle_notch != IdleNotch::Empty {
+            self.idle_widgets = vec![self.idle_notch];
+        }
         self
+    }
+
+    /// Turns an idle widget on or off (`Empty` clears them all). The legacy single choice follows the first one.
+    pub fn toggle_idle_widget(&mut self, w: IdleNotch) {
+        if w == IdleNotch::Empty {
+            self.idle_widgets.clear();
+        } else if let Some(i) = self.idle_widgets.iter().position(|x| *x == w) {
+            self.idle_widgets.remove(i);
+        } else {
+            self.idle_widgets.push(w);
+        }
+        self.idle_notch = self.idle_widgets.first().copied().unwrap_or(IdleNotch::Empty);
     }
 
     /// Reads settings text. A file that is not valid TOML gives the defaults (the caller logs it); a field of the wrong type
@@ -200,6 +259,29 @@ mod tests {
     }
 
     #[test]
+    fn idle_widgets_migrate_from_the_single_choice_and_toggle() {
+        let s = Settings::parse("idle_notch = \"time\"\n").unwrap();
+        assert_eq!(s.idle_widgets, vec![IdleNotch::Time]);
+        let mut s = s;
+        s.toggle_idle_widget(IdleNotch::Date);
+        s.toggle_idle_widget(IdleNotch::Battery);
+        assert_eq!(s.idle_widgets, vec![IdleNotch::Time, IdleNotch::Date, IdleNotch::Battery]);
+        s.toggle_idle_widget(IdleNotch::Time);
+        assert_eq!(s.idle_notch, IdleNotch::Date);
+        let back = Settings::parse(&s.to_toml()).unwrap();
+        assert_eq!(back.idle_widgets, vec![IdleNotch::Date, IdleNotch::Battery]);
+        s.toggle_idle_widget(IdleNotch::Empty);
+        assert!(s.idle_widgets.is_empty() && s.idle_notch == IdleNotch::Empty);
+        assert!(Settings::parse(&s.to_toml()).unwrap().idle_widgets.is_empty());
+    }
+
+    #[test]
+    fn always_show_wins_over_always_hide() {
+        let s = Settings::parse("always_hide = true\nalways_show = true\n").unwrap();
+        assert!(s.always_show && !s.always_hide);
+    }
+
+    #[test]
     fn out_of_range_values_are_pulled_in() {
         let s = Settings::parse("size_percent = 900\npill_gap = 400\nclipboard_max = 1\nnotification_seconds = 0\nhover_delay_ms = 99999\n").unwrap();
         assert_eq!((s.size_percent, s.pill_gap, s.clipboard_max, s.notification_seconds, s.hover_delay_ms), (160, 48, 10, 2, 1000));
@@ -219,6 +301,7 @@ mod tests {
             backdrop: Backdrop::Acrylic,
             music_blur: false,
             idle_notch: IdleNotch::Battery,
+            idle_widgets: vec![IdleNotch::Battery],
             mini_on_change: false,
             close_with_rustyfiles: true,
             ..Settings::default()

@@ -16,4 +16,5 @@ pub mod motion;
 pub mod notifications;
 pub mod settings;
 pub mod state;
+pub mod stopwatch;
 pub mod timer;

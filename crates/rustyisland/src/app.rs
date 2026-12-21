@@ -29,7 +29,8 @@ use island_core::marquee::{self, Marquee};
 use island_core::media::{self, AppFilter, AutoPause};
 use island_core::motion::{Anim, Spring};
 use island_core::notifications::{Feed, ago};
-use island_core::settings::{Backdrop, FilterMode, IdleNotch, Monitor, Settings, Style};
+use island_core::settings::{Backdrop, ClipLayout, FilterMode, IdleNotch, Monitor, Settings, Style, TimerView};
+use island_core::stopwatch::{self, Stopwatch};
 use island_core::state::{Island, Mode, Tab, Timing};
 use island_core::timer::{PRESETS_SECS, Timer, TimerPhase};
 use windows::Win32::Foundation::HWND;
@@ -260,9 +261,10 @@ fn timing(s: &Settings) -> Timing {
         hover_delay: s.hover_delay_ms as f64 / 1000.0,
         close_delay: s.close_delay_ms as f64 / 1000.0,
         peek_secs: s.notification_seconds as f64,
-        hide_on_fullscreen: s.hide_on_fullscreen,
-        hide_on_maximized: s.hide_on_maximized,
-        always_hide: s.always_hide,
+        // "Always show" overrides the three ways of hiding.
+        hide_on_fullscreen: s.hide_on_fullscreen && !s.always_show,
+        hide_on_maximized: s.hide_on_maximized && !s.always_show,
+        always_hide: s.always_hide && !s.always_show,
     }
 }
 
@@ -478,6 +480,9 @@ struct IslandView {
     /// Countdown timer state machine.
     timer: Timer,
     timer_done_until: f64,
+    /// Stopwatch of the Timer tab's Stopwatch view.
+    stopwatch: Stopwatch,
+    last_sw_tick: f64,
     /// System volume / brightness OSD mini-island.
     osd_kind: Option<OsdKind>,
     osd_until: f64,
@@ -743,6 +748,8 @@ impl IslandView {
             sysinfo,
             timer: Timer::new(),
             timer_done_until: 0.0,
+            stopwatch: Stopwatch::new(),
+            last_sw_tick: 0.0,
             osd_kind: None,
             osd_until: 0.0,
             osd_anim: Anim::new(0.0, Spring::SNAP),
@@ -784,6 +791,15 @@ impl IslandView {
             if !self.island.hidden_by_fullscreen() {
                 self.timer_done_until = now + 6.0;
             }
+            changed = true;
+        }
+        if self.stopwatch.running()
+            && self.island.mode() == Mode::Open
+            && self.island.tab() == Tab::Timer
+            && self.settings.timer_view == TimerView::Stopwatch
+            && now - self.last_sw_tick >= 0.04
+        {
+            self.last_sw_tick = now;
             changed = true;
         }
         if self.timer.phase() == TimerPhase::Running && now - self.last_timer_tick >= 0.25 {
@@ -3117,7 +3133,24 @@ impl IslandView {
                 self.tr("Always hide"),
                 s.always_hide,
                 cx,
-                |s| s.always_hide = !s.always_hide,
+                |s| {
+                    s.always_hide = !s.always_hide;
+                    if s.always_hide {
+                        s.always_show = false;
+                    }
+                },
+            ))
+            .child(self.toggle(
+                "t-alwaysshow",
+                self.tr("Always show"),
+                s.always_show,
+                cx,
+                |s| {
+                    s.always_show = !s.always_show;
+                    if s.always_show {
+                        s.always_hide = false;
+                    }
+                },
             ))
             .child(self.toggle(
                 "t-full",
@@ -3211,10 +3244,10 @@ impl IslandView {
             idle_row = idle_row.child(self.chip_c(
                 id,
                 label,
-                s.idle_notch == mode,
+                if mode == IdleNotch::Empty { s.idle_widgets.is_empty() } else { s.idle_widgets.contains(&mode) },
                 cx,
                 move |t, w, cx| {
-                    t.edit(w, cx, |s| s.idle_notch = mode);
+                    t.edit(w, cx, |s| s.toggle_idle_widget(mode));
                 },
             ));
         }
@@ -3811,7 +3844,131 @@ impl IslandView {
             .child(agenda)
     }
 
+    /// The Timer tab: a switch between the Clock, the countdown Timer and the Stopwatch, and the chosen view below it.
     fn timer_body(&self, now: f64, cx: &mut Context<Self>) -> impl IntoElement {
+        let k = self.layout.scale;
+        let view = self.settings.timer_view;
+        let mut switch = div().flex().flex_row().items_center().gap(px(4.0 * k));
+        for (id, label, v) in [
+            ("tv-clock", self.tr("Clock"), TimerView::Clock),
+            ("tv-timer", self.tr("Timer"), TimerView::Timer),
+            ("tv-stopwatch", self.tr("Stopwatch"), TimerView::Stopwatch),
+        ] {
+            switch = switch.child(self.chip_c(id, label, view == v, cx, move |t, w, cx| t.edit(w, cx, |s| s.timer_view = v)));
+        }
+        let content = match view {
+            TimerView::Timer => self.timer_countdown(now, cx).into_any_element(),
+            TimerView::Stopwatch => self.stopwatch_view(now, cx).into_any_element(),
+            TimerView::Clock => self.clock_view().into_any_element(),
+        };
+        div().flex_1().min_h(px(0.0)).flex().flex_col().gap(px(8.0 * k)).child(switch).child(content)
+    }
+
+    /// The time and the date, large: for those who just want a clock when they pull the notch.
+    fn clock_view(&self) -> impl IntoElement {
+        let k = self.layout.scale;
+        let p = self.pal;
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(2.0 * k))
+            .child(
+                div()
+                    .font_family(self.mono_font.clone())
+                    .font_weight(FontWeight::BOLD)
+                    .text_size(px(40.0 * k))
+                    .text_color(rgb(p.text))
+                    .child(self.sysinfo.time_str.clone()),
+            )
+            .child(div().text_size(px(13.0 * k)).text_color(rgb(p.dim)).child(self.sysinfo.date_str.clone()))
+    }
+
+    fn stopwatch_view(&self, now: f64, cx: &mut Context<Self>) -> impl IntoElement {
+        let k = self.layout.scale;
+        let p = self.pal;
+        let running = self.stopwatch.running();
+        let round_btn = |id: &'static str| {
+            div().id(id).size(px(34.0 * k)).rounded_xl().flex().items_center().justify_center().cursor_pointer().bg(rgba(p.card)).hover(move |s| s.bg(rgba(p.hover)))
+        };
+        let controls = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(7.0 * k))
+            .child(
+                div()
+                    .id("sw-toggle")
+                    .size(px(38.0 * k))
+                    .rounded_xl()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .bg(if running { rgba(p.card) } else { rgba((ACCENT << 8) | 0xff) })
+                    .child(Self::transport_glyph(if running { 2 } else { 1 }, 17.0 * k, if running { p.text } else { BADGE_FG }))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let now = this.now();
+                        this.stopwatch.toggle(now);
+                        cx.stop_propagation();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                round_btn("sw-lap")
+                    .w_auto()
+                    .px(px(9.0 * k))
+                    .opacity(if running { 1.0 } else { 0.4 })
+                    .child(div().text_size(px(11.5 * k)).text_color(rgb(p.dim)).child(self.tr("Lap")))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let now = this.now();
+                        this.stopwatch.lap(now);
+                        cx.stop_propagation();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                round_btn("sw-reset").child(Self::icon(IconName::RotateCcw.path(), 15.0 * k, p.dim)).on_click(cx.listener(|this, _, _, cx| {
+                    this.stopwatch.reset();
+                    cx.stop_propagation();
+                    cx.notify();
+                })),
+            );
+        let main_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .font_family(self.mono_font.clone())
+                    .font_weight(FontWeight::BOLD)
+                    .text_size(px(30.0 * k))
+                    .text_color(rgb(p.text))
+                    .child(stopwatch::format_elapsed(self.stopwatch.elapsed(now))),
+            )
+            .child(controls);
+        let mut laps = div().flex().flex_col().gap(px(1.0 * k)).overflow_hidden();
+        for (n, split, total) in self.stopwatch.laps().into_iter().take(2) {
+            laps = laps.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .font_family(self.mono_font.clone())
+                    .text_size(px(11.0 * k))
+                    .text_color(rgb(p.dim))
+                    .child(format!("#{n}"))
+                    .child(format!("+{}", stopwatch::format_elapsed(split)))
+                    .child(stopwatch::format_elapsed(total)),
+            );
+        }
+        div().flex_1().flex().flex_col().justify_between().gap(px(6.0 * k)).child(main_row).child(laps)
+    }
+
+    fn timer_countdown(&self, now: f64, cx: &mut Context<Self>) -> impl IntoElement {
         let k = self.layout.scale;
         let p = self.pal;
         let phase = self.timer.phase();
@@ -4199,10 +4356,35 @@ impl IslandView {
             )
     }
 
+    /// What the closed notch shows when idle: one widget fills it, several share it side by side (Date + Time + Battery, ...).
     fn idle_content(&self) -> Option<AnyElement> {
         let k = self.layout.scale;
+        let modes = if self.settings.idle_widgets.is_empty() {
+            vec![self.settings.idle_notch]
+        } else {
+            self.settings.idle_widgets.clone()
+        };
+        let mut items: Vec<AnyElement> = modes.into_iter().filter_map(|m| self.idle_one(m)).collect();
+        match items.len() {
+            0 => None,
+            1 => items.pop(),
+            _ => Some(
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .px(px(4.0 * k))
+                    .children(items.into_iter().map(|e| div().flex_1().min_w(px(0.0)).h_full().child(e)))
+                    .into_any_element(),
+            ),
+        }
+    }
+
+    fn idle_one(&self, mode: IdleNotch) -> Option<AnyElement> {
+        let k = self.layout.scale;
         let p = self.pal;
-        match self.settings.idle_notch {
+        match mode {
             IdleNotch::Empty => None,
             IdleNotch::Battery => {
                 let b = self.sysinfo.battery;
