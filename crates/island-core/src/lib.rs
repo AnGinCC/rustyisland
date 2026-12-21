@@ -9,6 +9,7 @@ pub mod clock;
 pub mod color;
 pub mod cover;
 pub mod geometry;
+pub mod i18n;
 pub mod marquee;
 pub mod media;
 pub mod motion;
