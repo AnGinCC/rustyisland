@@ -32,11 +32,21 @@ pub struct Timing {
     pub hide_on_fullscreen: bool,
     /// Also hide while a window is maximized (it covers the work area, the notch sits over its title bar).
     pub hide_on_maximized: bool,
+    /// Keep the closed island hidden until hovered on the top wake strip (or woken by a notification/OSD/flash).
+    pub always_hide: bool,
 }
 
 impl Default for Timing {
     fn default() -> Self {
-        Timing { open_on_hover: true, hover_delay: 0.18, close_delay: 0.35, peek_secs: 5.0, hide_on_fullscreen: true, hide_on_maximized: false }
+        Timing {
+            open_on_hover: true,
+            hover_delay: 0.18,
+            close_delay: 0.35,
+            peek_secs: 5.0,
+            hide_on_fullscreen: true,
+            hide_on_maximized: false,
+            always_hide: false,
+        }
     }
 }
 
@@ -104,9 +114,16 @@ impl Island {
         !self.hidden_by_fullscreen() && self.maximized && self.timing.hide_on_maximized
     }
 
-    /// Hidden by a full-screen program or a maximized window (the user's switches), whatever the pointer is doing.
+    /// Hidden by "Always hide" or a maximized window (not by a full-screen program): transient overlays like OSD,
+    /// new-song mini flashes, and timer-done banners may still pop briefly.
+    pub fn hidden_soft(&self) -> bool {
+        !self.hidden_by_fullscreen()
+            && (self.timing.always_hide || (self.maximized && self.timing.hide_on_maximized))
+    }
+
+    /// Hidden by a full-screen program, "Always hide", or a maximized window (the user's switches), whatever the pointer is doing.
     pub fn hidden(&self) -> bool {
-        self.hidden_by_fullscreen() || (self.maximized && self.timing.hide_on_maximized)
+        self.hidden_by_fullscreen() || self.hidden_soft()
     }
 
     /// The pointer is on the wake strip (or opened panel) while hidden.
@@ -164,9 +181,36 @@ impl Island {
     pub fn close(&mut self) {
         self.mode = Mode::Closed;
         self.pinned = false;
+        if !self.pointer_inside {
+            self.revealed = false;
+        }
         self.hover_since = None;
         self.leave_since = None;
         self.peek_until = None;
+    }
+
+    /// Updates the user's timing and hide switches. If the island just became hidden while the pointer is already on it
+    /// (for instance, toggling "Always hide" inside Settings), keep it revealed until the pointer leaves.
+    pub fn set_timing(&mut self, timing: Timing) {
+        self.timing = timing;
+        if self.hidden() {
+            if self.pointer_inside {
+                self.revealed = true;
+            } else if !self.pinned && self.mode != Mode::Peek {
+                self.revealed = false;
+                self.close();
+            }
+        } else {
+            self.revealed = false;
+        }
+    }
+
+    /// Opens the island on explicit user request (e.g. launching `rustyisland.exe` again to open Settings), even while hidden.
+    pub fn reveal_and_open(&mut self) {
+        if self.hidden() {
+            self.revealed = true;
+        }
+        self.open();
     }
 
     /// The pin keeps the island open while the pointer is away (to copy several clipboard entries, say).
@@ -472,6 +516,61 @@ mod tests {
             assert_eq!(i.mode(), Mode::Closed);
             assert!(!i.visible(), "returns to hidden once peek finishes");
         }
+    }
+
+    #[test]
+    fn always_hide_hides_at_rest_reveals_on_hover_and_peeks_on_notification() {
+        let mut i = Island::new(Timing { always_hide: true, ..Timing::default() });
+        assert!(!i.visible());
+        assert!(i.hidden_soft());
+        assert!(!i.hidden_by_fullscreen());
+
+        i.pointer(1.0, true);
+        assert!(i.visible());
+        assert!(i.revealed());
+        i.tick(1.2);
+        assert_eq!(i.mode(), Mode::Open);
+
+        i.pointer(2.0, false);
+        assert_eq!(i.mode(), Mode::Closed);
+        assert!(!i.visible());
+
+        i.notification(3.0);
+        assert_eq!(i.mode(), Mode::Peek);
+        assert!(i.visible());
+        i.tick(8.0);
+        assert_eq!(i.mode(), Mode::Closed);
+        assert!(!i.visible());
+    }
+
+    #[test]
+    fn toggling_always_hide_while_pointer_inside_keeps_open_until_leave() {
+        let mut i = island();
+        i.pointer(0.0, true);
+        i.tick(0.2);
+        assert_eq!(i.mode(), Mode::Open);
+
+        i.set_timing(Timing { always_hide: true, ..Timing::default() });
+        assert!(i.visible());
+        assert_eq!(i.mode(), Mode::Open);
+
+        i.pointer(1.0, false);
+        assert!(!i.visible());
+        assert_eq!(i.mode(), Mode::Closed);
+    }
+
+    #[test]
+    fn reveal_and_open_works_while_always_hidden_and_close_hides_again() {
+        let mut i = Island::new(Timing { always_hide: true, ..Timing::default() });
+        assert!(!i.visible());
+
+        i.reveal_and_open();
+        assert!(i.visible());
+        assert_eq!(i.mode(), Mode::Open);
+
+        i.close();
+        assert!(!i.visible());
+        assert_eq!(i.mode(), Mode::Closed);
     }
 
     #[test]

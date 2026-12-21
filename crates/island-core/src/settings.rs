@@ -77,6 +77,8 @@ pub struct Settings {
     pub hide_on_fullscreen: bool,
     /// Also slides away while a window is maximized. Off by default.
     pub hide_on_maximized: bool,
+    /// Keeps the closed island hidden until you hover the top wake strip (notifications, OSD, and new-song flashes still show).
+    pub always_hide: bool,
     /// Legacy setting retained for backward-compatible TOML deserialization (tabs are always shown).
     #[serde(default = "default_true", skip_serializing)]
     pub notifications: bool,
@@ -124,6 +126,7 @@ impl Default for Settings {
             close_delay_ms: 350,
             hide_on_fullscreen: true,
             hide_on_maximized: false,
+            always_hide: false,
             notifications: true,
             notification_seconds: 5,
             music: true,
@@ -233,6 +236,13 @@ mod tests {
             let s = Settings { idle_notch: mode, ..Settings::default() };
             assert_eq!(Settings::parse(&s.to_toml()).unwrap().idle_notch, mode);
         }
+    }
+
+    #[test]
+    fn always_hide_round_trips() {
+        assert!(!Settings::default().always_hide);
+        let s = Settings { always_hide: true, ..Settings::default() };
+        assert!(Settings::parse(&s.to_toml()).unwrap().always_hide);
     }
 
     #[test]
