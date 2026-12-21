@@ -2279,6 +2279,10 @@ impl IslandView {
         let open_music = self.island.mode() == Mode::Open && self.island.tab() == Tab::Music;
         let title_t = ease_out_cubic((flip_t * 1.15).clamp(0.0, 1.0));
         let art_t = ease_out_cubic(((flip_t - 0.12) / 0.88).clamp(0.0, 1.0));
+        let title_alpha = title_t;
+        let title_y = 10.0 * k * (1.0 - title_t);
+        let art_alpha = art_t;
+        let art_y = 8.0 * k * (1.0 - art_t);
         let seek_h = if self.seek_hover.is_some() || self.drag_seek.is_some() { 5.5 * k } else { 4.0 * k };
 
         div()
