@@ -77,19 +77,11 @@ fn capital(word: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Resolves the Windows UI language into an interface language.
-///
-/// Simplified Chinese (0x0804, 0x1004), Traditional Chinese (0x0404) and Hong Kong Chinese
-/// (0x0c04) all map to the Simplified Chinese catalog; every other language uses the English
-/// source text.
-pub fn system_language() -> island_core::i18n::Language {
+/// The locale code of the Windows UI language ("fr", "zh-CN", ...; "en" when there is no translation for it).
+pub fn system_locale_code() -> &'static str {
     // SAFETY: GetUserDefaultUILanguage has no parameters and cannot fail or invalidate memory.
     let lang_id = unsafe { GetUserDefaultUILanguage() };
-    if lang_id == 0x0804 || lang_id == 0x1004 || lang_id == 0x0404 || lang_id == 0x0c04 {
-        island_core::i18n::Language::ChineseSimplified
-    } else {
-        island_core::i18n::Language::English
-    }
+    island_core::i18n::code_for_langid(lang_id)
 }
 
 fn read_locale() -> (ClockFormats, LocaleNames, u8) {

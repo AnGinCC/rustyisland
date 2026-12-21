@@ -152,43 +152,51 @@ pub fn settings_path() -> Option<PathBuf> {
     )
 }
 
-/// Path to the user's translation override file, next to the executable (`i18n/zh-CN.toml`).
-fn translation_path() -> Option<PathBuf> {
-    Some(
-        std::env::current_exe()
-            .ok()?
-            .parent()?
-            .join("i18n")
-            .join("zh-CN.toml"),
-    )
+/// rustyfiles passes `--lang <code>` ("fr-FR", "zh-CN", "tr", or "system") when launching the island.
+fn lang_arg() -> Option<String> {
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        if a == "--lang" {
+            return args.next();
+        }
+    }
+    None
 }
 
-/// Builds the active catalog: built-in baseline for the system language, plus a user override.
-///
-/// The override file is optional and may be hand-edited; a missing or malformed file is logged and
-/// ignored, so a broken translation can never keep the island from starting.
-fn load_catalog() -> Catalog {
-    use island_core::i18n::Language;
+/// The locale code to translate to: what rustyfiles passed, or the Windows UI language for "system" / nothing.
+fn locale_code() -> String {
+    match lang_arg() {
+        Some(c) if !c.trim().is_empty() && !c.eq_ignore_ascii_case("system") => c,
+        _ => win::sysinfo::system_locale_code().to_string(),
+    }
+}
 
-    let language = win::sysinfo::system_language();
-    let mut catalog = match language {
-        Language::ChineseSimplified => Catalog::builtin_zh_cn(),
-        Language::English => Catalog::default(),
-    };
-    if language == Language::ChineseSimplified {
-        if let Some(path) = translation_path() {
-            match std::fs::read_to_string(&path) {
-                Ok(text) => match Catalog::from_toml(&text) {
-                    Ok(user) => catalog.merge(user),
-                    Err(e) => win::log::log(&format!(
-                        "translation file not read ({e}); using the built-in baseline"
-                    )),
-                },
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => win::log::log(&format!(
-                    "translation file not read ({e}); using the built-in baseline"
-                )),
-            }
+/// Paths of the user's translation override files for a locale, next to the executable (`i18n/fr.toml`, `i18n/fr-FR.toml`).
+fn translation_paths(code: &str) -> Vec<PathBuf> {
+    let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.join("i18n"))) else { return Vec::new() };
+    let stem = island_core::i18n::file_stem(code);
+    let mut names = vec![format!("{stem}.toml")];
+    if !code.eq_ignore_ascii_case(&stem) {
+        names.push(format!("{code}.toml"));
+    }
+    names.into_iter().map(|n| dir.join(n)).collect()
+}
+
+/// Builds the active catalog: the built-in one for the language (if any), plus the user's override files.
+///
+/// An override file is optional and may be hand-edited; a missing or malformed file is logged and ignored, so a broken
+/// translation can never keep the island from starting.
+fn load_catalog() -> Catalog {
+    let code = locale_code();
+    let mut catalog = island_core::i18n::builtin_for(&code).unwrap_or_default();
+    for path in translation_paths(&code) {
+        match std::fs::read_to_string(&path) {
+            Ok(text) => match Catalog::from_toml(&text) {
+                Ok(user) => catalog.merge(user),
+                Err(e) => win::log::log(&format!("translation file not read ({e}); using the built-in baseline")),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => win::log::log(&format!("translation file not read ({e}); using the built-in baseline")),
         }
     }
     catalog
