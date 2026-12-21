@@ -418,6 +418,7 @@ struct IslandView {
     focus: FocusHandle,
     rx: Receiver<Event>,
     media_cmd: Sender<Cmd>,
+    toast_cmd: Sender<win::toasts::ToastCmd>,
     rows: Vec<Row>,
     autopause: AutoPause,
     filter: AppFilter,
@@ -555,7 +556,7 @@ impl IslandView {
         let (tx, rx) = channel();
         win::instance::listen(tx.clone());
         win::clipboard::spawn(tx.clone());
-        win::toasts::spawn(tx.clone());
+        let toast_cmd = win::toasts::spawn(tx.clone());
         win::cover::spawn(tx.clone(), cover_mon.clone());
         win::volume::spawn(tx.clone());
         win::brightness::spawn(tx.clone());
@@ -691,6 +692,7 @@ impl IslandView {
             focus: cx.focus_handle(),
             rx,
             media_cmd,
+            toast_cmd,
             rows: Vec::new(),
             autopause: AutoPause::new(),
             filter: settings.music_app_filter(),
@@ -2537,13 +2539,34 @@ impl IslandView {
         let _ = self.media_cmd.send(Cmd::Volume(v));
     }
 
-    fn notif_card(
-        &self,
-        window: &mut Window,
-        n: &island_core::notifications::Notif,
-        compact: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn open_notif(&mut self, id: u32, cx: &mut Context<Self>) {
+        if let Some(n) = self.feed.get(id).cloned() {
+            let _ = self.toast_cmd.send(win::toasts::ToastCmd::Activate { id, aumid: n.aumid, app: n.app });
+        }
+        self.feed.remove(id);
+        self.toast_icons.remove(&id);
+        self.prune_imgs();
+        let now = self.now();
+        self.island.close();
+        self.open.retarget(now, 0.0, Spring::CLOSE);
+        self.peek.retarget(now, 0.0, Spring::SNAP);
+        cx.notify();
+    }
+
+    fn dismiss_notif(&mut self, id: u32, cx: &mut Context<Self>) {
+        let _ = self.toast_cmd.send(win::toasts::ToastCmd::Dismiss(id));
+        self.feed.remove(id);
+        self.toast_icons.remove(&id);
+        self.prune_imgs();
+        if self.island.mode() == Mode::Peek {
+            let now = self.now();
+            self.island.close();
+            self.peek.retarget(now, 0.0, Spring::SNAP);
+        }
+        cx.notify();
+    }
+
+    fn notif_card(&self, window: &mut Window, n: &island_core::notifications::Notif, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let k = self.layout.scale;
         let p = self.pal;
         let id = n.id;
@@ -2558,42 +2581,34 @@ impl IslandView {
         div()
             .id(("notif", id as usize))
             .w_full()
+            .when(compact, |d| d.h_full())
             .flex()
             .flex_row()
             .gap(px(9.0 * k))
             .p(px(7.0 * k))
             .rounded_xl()
+            .cursor_pointer()
             .bg(rgba(p.card))
-            .child(
-                match self
-                    .toast_icons
-                    .get(&id)
-                    .and_then(|r| self.pic(&Some(r.clone())))
-                {
-                    Some(i) => div()
-                        .size(px(32.0 * k))
-                        .flex_none()
-                        .child(
-                            img(i)
-                                .size_full()
-                                .rounded(px(9.0 * k))
-                                .object_fit(ObjectFit::Cover),
-                        )
-                        .into_any_element(),
-                    None => div()
-                        .size(px(32.0 * k))
-                        .flex_none()
-                        .rounded(px(9.0 * k))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(rgb(0xf2a20c))
-                        .text_color(rgb(BADGE_FG))
-                        .text_size(px(15.0 * k))
-                        .child(initial)
-                        .into_any_element(),
-                },
-            )
+            .hover(move |s| s.bg(rgba(p.hover)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.open_notif(id, cx);
+                cx.stop_propagation();
+            }))
+            .child(match self.toast_icons.get(&id).and_then(|r| self.pic(&Some(r.clone()))) {
+                Some(i) => div().size(px(32.0 * k)).flex_none().child(img(i).size_full().rounded(px(9.0 * k)).object_fit(ObjectFit::Cover)).into_any_element(),
+                None => div()
+                    .size(px(32.0 * k))
+                    .flex_none()
+                    .rounded(px(9.0 * k))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(rgb(0xf2a20c))
+                    .text_color(rgb(BADGE_FG))
+                    .text_size(px(15.0 * k))
+                    .child(initial)
+                    .into_any_element(),
+            })
             .child(
                 div()
                     .flex_1()
@@ -2640,11 +2655,8 @@ impl IslandView {
                             .cursor_pointer()
                             .child(Self::icon("icons/x.svg", 11.0 * k, p.dim))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.feed.remove(id);
-                                this.toast_icons.remove(&id);
-                                this.prune_imgs();
+                                this.dismiss_notif(id, cx);
                                 cx.stop_propagation();
-                                cx.notify();
                             })),
                     ),
             )
@@ -4466,6 +4478,12 @@ impl Render for IslandView {
             .overflow_hidden()
             .text_size(px(12.5 * k))
             .on_click(cx.listener(|this, _, _, cx| {
+                if this.island.mode() == Mode::Peek {
+                    if let Some(id) = this.feed.latest().map(|n| n.id) {
+                        this.open_notif(id, cx);
+                        return;
+                    }
+                }
                 let now = this.now();
                 this.island.pointer(now, true);
                 this.island.click(now);

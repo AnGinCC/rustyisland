@@ -64,8 +64,12 @@ MIT licensed.
 
 ## Status
 
-0.4.1 is experimental: it builds in CI and its logic is unit-tested (113 tests), but it has not been tested on a live Windows desktop
+0.4.2 is experimental: it builds in CI and its logic is unit-tested (114 tests), but it has not been tested on a live Windows desktop
 in this release.
+
+New in 0.4.2:
+- **Clickable notifications**: clicking a notification card in the Notifications tab or while peeking focuses or activates the source app (packaged UWP/MSIX, Squirrel/Electron, or tray-minimized desktop apps), clears the toast from Windows Action Center, and closes the island. Dismiss (`×`) removes the toast from Action Center too.
+- **Steady peek hover & event wakeup**: hovering a peeking notification holds it steady for 0.75 s before expanding so clicks land cleanly, and `UserNotificationListener::NotificationChanged` wakes the toast reader immediately.
 
 New in 0.4.1:
 - **Instant music animations**: clicking Play/Pause or Next/Previous now animates immediately on click (optimistic cover scale/brightness, play/pause icon, card flip, and title/artist fade-out) instead of waiting on a 1 s poll.

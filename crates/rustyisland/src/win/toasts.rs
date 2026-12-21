@@ -4,15 +4,22 @@
 //! then peeks for new arrivals. Falls back through WinRT `GetLogo`, `shell:AppsFolder`, and running exe icons.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use island_core::notifications::Notif;
+use windows::Foundation::TypedEventHandler;
 use windows::UI::Notifications::Management::{UserNotificationListener, UserNotificationListenerAccessStatus};
 use windows::UI::Notifications::{KnownNotificationBindings, NotificationKinds, UserNotification};
 
 use super::image::{self, Raw};
 use super::{Event, Tx, unix_now};
+
+pub enum ToastCmd {
+    Activate { id: u32, aumid: String, app: String },
+    Dismiss(u32),
+    Refresh,
+}
 
 fn resolve_logo(
     n: &UserNotification,
@@ -68,14 +75,21 @@ fn convert(n: &UserNotification) -> Option<(Notif, String, String)> {
     let mut lines = binding.GetTextElements().ok()?.into_iter().map(|t| t.Text().map(|s| s.to_string()).unwrap_or_default());
     let title = lines.next().unwrap_or_default();
     let body = lines.collect::<Vec<_>>().join("\n");
-    Some((Notif { id, app: app.clone(), title, body, at: unix_now() }, aumid, app))
+    Some((Notif { id, aumid: aumid.clone(), app: app.clone(), title, body, at: unix_now() }, aumid, app))
 }
 
-pub fn spawn(tx: Tx) {
+pub fn spawn(tx: Tx) -> mpsc::Sender<ToastCmd> {
+    let (cmd_tx, cmd_rx) = mpsc::channel::<ToastCmd>();
+    let wake_tx = cmd_tx.clone();
     std::thread::spawn(move || {
         super::init_com();
         let Ok(listener) = UserNotificationListener::Current() else {
             let _ = tx.send(Event::ToastAccess(false));
+            while let Ok(cmd) = cmd_rx.recv() {
+                if let ToastCmd::Activate { aumid, app, .. } = cmd {
+                    super::appicon::activate_notif_app(&aumid, &app);
+                }
+            }
             return;
         };
         let allowed = listener
@@ -85,12 +99,60 @@ pub fn spawn(tx: Tx) {
             .unwrap_or(false);
         let _ = tx.send(Event::ToastAccess(allowed));
         if !allowed {
+            while let Ok(cmd) = cmd_rx.recv() {
+                if let ToastCmd::Activate { aumid, app, .. } = cmd {
+                    super::appicon::activate_notif_app(&aumid, &app);
+                }
+            }
             return;
         }
+        let token = listener
+            .NotificationChanged(&TypedEventHandler::new(move |_, _| {
+                let _ = wake_tx.send(ToastCmd::Refresh);
+                Ok(())
+            }))
+            .ok();
         let mut known: HashSet<u32> = HashSet::new();
         let mut icon_cache: HashMap<String, Option<Arc<Raw>>> = HashMap::new();
         let mut first = true;
         loop {
+            let mut should_read = first;
+            let mut handle = |cmd: ToastCmd| match cmd {
+                ToastCmd::Activate { id, aumid, app } => {
+                    super::appicon::activate_notif_app(&aumid, &app);
+                    let _ = listener.RemoveNotification(id);
+                    known.remove(&id);
+                }
+                ToastCmd::Dismiss(id) => {
+                    let _ = listener.RemoveNotification(id);
+                    known.remove(&id);
+                }
+                ToastCmd::Refresh => {
+                    should_read = true;
+                }
+            };
+            if !first {
+                match cmd_rx.recv_timeout(Duration::from_millis(800)) {
+                    Ok(cmd) => {
+                        handle(cmd);
+                        while let Ok(more) = cmd_rx.try_recv() {
+                            handle(more);
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        should_read = true;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        if let Some(t) = token {
+                            let _ = listener.RemoveNotificationChanged(t);
+                        }
+                        return;
+                    }
+                }
+            }
+            if !should_read {
+                continue;
+            }
             if let Ok(list) = listener.GetNotificationsAsync(NotificationKinds::Toast).and_then(|o| o.join()) {
                 let mut now_ids = HashSet::new();
                 let mut items: Vec<UserNotification> = Vec::new();
@@ -107,6 +169,9 @@ pub fn spawn(tx: Tx) {
                         if let Some((notif, aumid, display)) = convert(n) {
                             let icon = resolve_logo(n, &aumid, &display, &mut icon_cache);
                             if tx.send(Event::Toast { notif, icon, peek: false }).is_err() {
+                                if let Some(t) = token {
+                                    let _ = listener.RemoveNotificationChanged(t);
+                                }
                                 return;
                             }
                         }
@@ -118,6 +183,9 @@ pub fn spawn(tx: Tx) {
                             if let Some((notif, aumid, display)) = convert(n) {
                                 let icon = resolve_logo(n, &aumid, &display, &mut icon_cache);
                                 if tx.send(Event::Toast { notif, icon, peek: true }).is_err() {
+                                    if let Some(t) = token {
+                                        let _ = listener.RemoveNotificationChanged(t);
+                                    }
                                     return;
                                 }
                             }
@@ -127,7 +195,7 @@ pub fn spawn(tx: Tx) {
                 known = now_ids;
                 first = false;
             }
-            std::thread::sleep(Duration::from_millis(800));
         }
     });
+    cmd_tx
 }

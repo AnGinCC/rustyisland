@@ -7,6 +7,8 @@ use std::collections::VecDeque;
 pub struct Notif {
     /// Windows' notification id (stable for one toast; an update of the same toast reuses it).
     pub id: u32,
+    /// Windows' AppUserModelID for activating the source app (empty if unavailable).
+    pub aumid: String,
     pub app: String,
     pub title: String,
     pub body: String,
@@ -27,6 +29,10 @@ impl Feed {
 
     pub fn items(&self) -> impl Iterator<Item = &Notif> {
         self.items.iter()
+    }
+
+    pub fn get(&self, id: u32) -> Option<&Notif> {
+        self.items.iter().find(|x| x.id == id)
     }
 
     pub fn len(&self) -> usize {
@@ -88,7 +94,7 @@ mod tests {
     use super::*;
 
     fn n(id: u32, title: &str) -> Notif {
-        Notif { id, app: "App".into(), title: title.into(), body: String::new(), at: 0 }
+        Notif { id, aumid: "App.Aumid".into(), app: "App".into(), title: title.into(), body: String::new(), at: 0 }
     }
 
     #[test]
@@ -132,7 +138,9 @@ mod tests {
         let mut f = Feed::new(10);
         f.push(n(1, "a"));
         f.push(n(2, "b"));
+        assert_eq!(f.get(1).map(|x| x.aumid.as_str()), Some("App.Aumid"));
         assert!(f.remove(1));
+        assert!(f.get(1).is_none());
         assert!(!f.remove(1));
         f.clear();
         assert!(f.is_empty());

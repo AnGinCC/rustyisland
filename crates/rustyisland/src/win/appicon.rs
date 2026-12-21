@@ -18,16 +18,17 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Shell::{
     AO_NONE, ApplicationActivationManager, IApplicationActivationManager, IShellItemImageFactory, SHCreateItemFromParsingName,
     SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, DestroyIcon, EnumChildWindows, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetIconInfo, GetWindow,
-    GetWindowLongPtrW, GetWindowThreadProcessId, HICON, ICONINFO, IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOWNORMAL,
-    SetForegroundWindow, ShowWindow, WS_EX_TOOLWINDOW,
+    BringWindowToTop, DestroyIcon, EnumChildWindows, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetForegroundWindow, GetIconInfo,
+    GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HICON, ICONINFO, IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOW,
+    SW_SHOWNORMAL, SetForegroundWindow, ShowWindow, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR, w};
 
@@ -74,6 +75,91 @@ fn candidate_exe(id: &str) -> String {
     format!("{stem}.exe")
 }
 
+/// Builds a deduplicated list of candidate lowercase `<name>.exe` names from an AUMID and/or display name.
+fn candidate_exes(aumid: &str, display: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |name: String| {
+        let low = name.trim().to_lowercase();
+        if low.is_empty() {
+            return;
+        }
+        let exe = if low.ends_with(".exe") { low } else { format!("{low}.exe") };
+        if !out.contains(&exe) {
+            out.push(exe);
+        }
+    };
+
+    if !aumid.trim().is_empty() {
+        let base = aumid.rsplit(['\\', '/']).next().unwrap_or(aumid).trim();
+        let lower = base.to_lowercase();
+        if lower.starts_with("chrome._crx_") || lower.starts_with("chrome.") {
+            push("chrome.exe".into());
+        } else if lower.starts_with("msedge._crx_") || lower.starts_with("msedge.") || lower == "msedge" {
+            push("msedge.exe".into());
+        } else if lower.starts_with("brave.") || lower == "brave" {
+            push("brave.exe".into());
+        } else if lower.starts_with("opera.") || lower == "opera" {
+            push("opera.exe".into());
+        } else if lower.starts_with("vivaldi.") || lower == "vivaldi" {
+            push("vivaldi.exe".into());
+        } else if lower.starts_with("firefox.") || lower == "firefox" {
+            push("firefox.exe".into());
+        }
+        // Squirrel / reverse-DNS AUMIDs (e.g. com.squirrel.Discord.Discord, com.tinyspeck.slack).
+        let before_bang = base.split('!').next().unwrap_or(base);
+        let before_pkg = before_bang.split('_').next().unwrap_or(before_bang);
+        if let Some(last_dot) = before_pkg.rsplit('.').next() {
+            let clean = last_dot.strip_suffix(".exe").or_else(|| last_dot.strip_suffix(".EXE")).unwrap_or(last_dot);
+            if !clean.is_empty() {
+                push(clean.to_string());
+            }
+        }
+        if !before_pkg.is_empty() {
+            let clean = before_pkg.strip_suffix(".exe").or_else(|| before_pkg.strip_suffix(".EXE")).unwrap_or(before_pkg);
+            push(clean.to_string());
+        }
+        push(candidate_exe(aumid));
+    }
+
+    let d = display.trim().to_lowercase();
+    if !d.is_empty() {
+        match d.as_str() {
+            "google chrome" => push("chrome.exe".into()),
+            "microsoft edge" => push("msedge.exe".into()),
+            "mozilla firefox" | "firefox" => push("firefox.exe".into()),
+            "visual studio code" => push("code.exe".into()),
+            "telegram desktop" | "telegram" => push("telegram.exe".into()),
+            "whatsapp" => push("whatsapp.exe".into()),
+            "microsoft teams" | "teams" => {
+                push("ms-teams.exe".into());
+                push("teams.exe".into());
+            }
+            "outlook" | "outlook (new)" => {
+                push("olk.exe".into());
+                push("outlook.exe".into());
+            }
+            "discord" => push("discord.exe".into()),
+            "slack" => push("slack.exe".into()),
+            "spotify" => push("spotify.exe".into()),
+            "steam" => push("steam.exe".into()),
+            "signal" => push("signal.exe".into()),
+            _ => {}
+        }
+        let compact: String = d.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        if !compact.is_empty() {
+            push(compact);
+        }
+        if let Some(word) = d.split_whitespace().next() {
+            let w: String = word.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+            if !w.is_empty() {
+                push(w);
+            }
+        }
+    }
+
+    out
+}
+
 fn packaged(id: &str) -> Option<Arc<Raw>> {
     let info = AppInfo::GetFromAppUserModelId(&HSTRING::from(id)).ok()?;
     let logo = info.DisplayInfo().ok()?.GetLogo(Size { Width: 64.0, Height: 64.0 }).ok()?;
@@ -98,9 +184,11 @@ fn shell_icon(id: &str) -> Option<Arc<Raw>> {
     }
 }
 
-/// The path of a running program matching `id`.
-fn exe_path(id: &str) -> Option<String> {
-    let want = candidate_exe(id);
+/// The path of a running program matching any lowercase `<name>.exe` in `wants`.
+fn exe_path_any(wants: &[String]) -> Option<String> {
+    if wants.is_empty() {
+        return None;
+    }
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
         let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
@@ -108,7 +196,8 @@ fn exe_path(id: &str) -> Option<String> {
         if Process32FirstW(snap, &mut entry).is_ok() {
             loop {
                 let len = entry.szExeFile.iter().position(|c| *c == 0).unwrap_or(entry.szExeFile.len());
-                if String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase() == want {
+                let exe = String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase();
+                if wants.iter().any(|w| w == &exe) {
                     if let Ok(proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, entry.th32ProcessID) {
                         let mut buf = [0u16; 520];
                         let mut n = buf.len() as u32;
@@ -129,6 +218,11 @@ fn exe_path(id: &str) -> Option<String> {
         let _ = CloseHandle(snap);
         found
     }
+}
+
+/// The path of a running program matching `id`.
+fn exe_path(id: &str) -> Option<String> {
+    exe_path_any(&[candidate_exe(id)])
 }
 
 fn from_exe(id: &str) -> Option<Arc<Raw>> {
@@ -200,11 +294,11 @@ unsafe fn icon_pixels(icon: HICON) -> Option<Arc<Raw>> {
     }
 }
 
-// ------------------------------------------------------------------ activation (clicking cover art)
+// ------------------------------------------------------------------ activation (cover art & notification cards)
 
 struct FindApp {
     id_lower: String,
-    want_exe: String,
+    want_exes: Vec<String>,
     found: Option<HWND>,
 }
 
@@ -232,9 +326,16 @@ fn process_exe_and_aumid(pid: u32) -> (Option<String>, Option<String>) {
     }
 }
 
+fn matches_app(id_lower: &str, want_exes: &[String], exe: Option<&str>, aumid: Option<&str>) -> bool {
+    if !id_lower.is_empty() && aumid == Some(id_lower) {
+        return true;
+    }
+    exe.is_some_and(|e| want_exes.iter().any(|w| w == e))
+}
+
 struct ChildMatch {
     id_lower: String,
-    want_exe: String,
+    want_exes: Vec<String>,
     matched: bool,
 }
 
@@ -244,7 +345,7 @@ unsafe extern "system" fn check_child(hwnd: HWND, lp: LPARAM) -> BOOL {
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     if pid != 0 {
         let (exe, aumid) = process_exe_and_aumid(pid);
-        if aumid.as_deref() == Some(ctx.id_lower.as_str()) || exe.as_deref() == Some(ctx.want_exe.as_str()) {
+        if matches_app(&ctx.id_lower, &ctx.want_exes, exe.as_deref(), aumid.as_deref()) {
             ctx.matched = true;
             return BOOL(0);
         }
@@ -270,9 +371,9 @@ unsafe extern "system" fn enum_top(hwnd: HWND, lp: LPARAM) -> BOOL {
             return BOOL(1);
         }
         let (exe, aumid) = process_exe_and_aumid(pid);
-        let mut hit = aumid.as_deref() == Some(ctx.id_lower.as_str()) || exe.as_deref() == Some(ctx.want_exe.as_str());
+        let mut hit = matches_app(&ctx.id_lower, &ctx.want_exes, exe.as_deref(), aumid.as_deref());
         if !hit && exe.as_deref() == Some("applicationframehost.exe") {
-            let mut cm = ChildMatch { id_lower: ctx.id_lower.clone(), want_exe: ctx.want_exe.clone(), matched: false };
+            let mut cm = ChildMatch { id_lower: ctx.id_lower.clone(), want_exes: ctx.want_exes.clone(), matched: false };
             let _ = EnumChildWindows(Some(hwnd), Some(check_child), LPARAM(&mut cm as *mut _ as isize));
             hit = cm.matched;
         }
@@ -284,28 +385,66 @@ unsafe extern "system" fn enum_top(hwnd: HWND, lp: LPARAM) -> BOOL {
     BOOL(1)
 }
 
-/// Brings the music player window matching `id` to the foreground, falling back to `IApplicationActivationManager` or `ShellExecuteW`.
-pub fn activate_app(id: &str) -> bool {
-    let mut finder = FindApp { id_lower: id.to_lowercase(), want_exe: candidate_exe(id), found: None };
+unsafe fn focus_hwnd(hwnd: HWND) {
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        let cur_tid = GetCurrentThreadId();
+        let fg = GetForegroundWindow();
+        let fg_tid = if !fg.0.is_null() { GetWindowThreadProcessId(fg, None) } else { 0 };
+        let target_tid = GetWindowThreadProcessId(hwnd, None);
+        let attached_fg = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let attached_tgt =
+            target_tid != 0 && target_tid != cur_tid && target_tid != fg_tid && AttachThreadInput(cur_tid, target_tid, true).as_bool();
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        if attached_tgt {
+            let _ = AttachThreadInput(cur_tid, target_tid, false);
+        }
+        if attached_fg {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
+    }
+}
+
+/// Brings the notifying app's window to the front, falling back to `IApplicationActivationManager`,
+/// re-launching the running executable (to wake tray-minimized apps), or opening `shell:AppsFolder\<aumid>`.
+pub fn activate_notif_app(aumid: &str, display: &str) -> bool {
+    let want_exes = candidate_exes(aumid, display);
+    let mut finder = FindApp { id_lower: aumid.trim().to_lowercase(), want_exes: want_exes.clone(), found: None };
     unsafe {
         let _ = EnumWindows(Some(enum_top), LPARAM(&mut finder as *mut _ as isize));
         if let Some(hwnd) = finder.found {
-            if IsIconic(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-            }
-            let _ = SetForegroundWindow(hwnd);
-            let _ = BringWindowToTop(hwnd);
+            focus_hwnd(hwnd);
             return true;
         }
-        // Fallback 1: packaged / AUMID activation (COM is already initialized on the media thread).
-        if let Ok(mgr) = CoCreateInstance::<_, IApplicationActivationManager>(&ApplicationActivationManager, None, CLSCTX_ALL) {
-            if mgr.ActivateApplication(&HSTRING::from(id), PCWSTR::null(), AO_NONE).is_ok() {
+        if !aumid.trim().is_empty() {
+            // Packaged / Start-Menu AUMID activation (COM is already initialized on the worker thread).
+            if let Ok(mgr) = CoCreateInstance::<_, IApplicationActivationManager>(&ApplicationActivationManager, None, CLSCTX_ALL) {
+                if mgr.ActivateApplication(&HSTRING::from(aumid), PCWSTR::null(), AO_NONE).is_ok() {
+                    return true;
+                }
+            }
+        }
+        if let Some(path) = exe_path_any(&want_exes) {
+            let r = ShellExecuteW(None, w!("open"), &HSTRING::from(path), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+            if r.0 as usize > 32 {
                 return true;
             }
         }
-        // Fallback 2: open the running exe path or shell:AppsFolder target.
-        let target = exe_path(id).unwrap_or_else(|| format!("shell:AppsFolder\\{id}"));
-        let r = ShellExecuteW(None, w!("open"), &HSTRING::from(target), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
-        r.0 as usize > 32
+        if !aumid.trim().is_empty() {
+            let target = format!("shell:AppsFolder\\{aumid}");
+            let r = ShellExecuteW(None, w!("open"), &HSTRING::from(target), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+            return r.0 as usize > 32;
+        }
+        false
     }
+}
+
+/// Brings the music player window matching `id` to the foreground, falling back to `IApplicationActivationManager` or `ShellExecuteW`.
+pub fn activate_app(id: &str) -> bool {
+    activate_notif_app(id, "")
 }
