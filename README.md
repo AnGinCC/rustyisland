@@ -101,3 +101,19 @@ New in 0.3.x (0.3.5 brings back the music player filter as a dedicated Settings 
 0.3.4: long titles scroll like Spotify's (a hover starts one round trip that carries on without the pointer, rests at the end,
 comes back at the same speed, and holds still when the pointer returns); the window is cut to exactly the island's shape, so
 no dark line shows under the rim.
+
+0.5.0:
+- **Language** follows rustyfiles (`--lang`): English, French, Turkish and Simplified Chinese are built in. To add another, put an
+  `i18n/<code>.toml` next to `rustyisland.exe` (`de.toml`, `ja.toml`, ...); the English text is the key (see `i18n/fr.toml` in the source).
+- **Notch**: no outline along the top edge, and glass backdrops use a plain straight-sided notch (the curved ears are kept for Solid);
+  the pale ring around the island (issue 13) is gone.
+- **Notifications and Clipboard** fill the panel and scroll (wheel, with a thin scrollbar). Clipboard entries show as a list or as cards (Settings).
+- **Timer tab** has Clock, Timer and Stopwatch (with laps); the view you leave it on is the one you get back.
+- **Idle notch** can show several widgets at once (Date, Time, Battery).
+- **Always show** keeps the closed island on screen over full-screen programs and maximized windows (it overrides Always hide).
+- **Calendar** has a Month view. **Right click** anywhere on the island: Settings, Pin, Exit. The pin dot has a hint.
+- **Portable rustyfiles**: the island keeps its settings, clipboard history and log in its own folder inside the portable copy.
+- **Start with Windows** is written again at every start, so it follows the new version folder after an update.
+- **MusicBee** does not publish itself to Windows' media controls. Install the "Windows 10 media integration" / SMTC plugin for MusicBee (or any
+  player that shows in the Windows volume flyout) and it appears in the island.
+- Notification pictures are not available: Windows gives the island the text and the app's icon only.

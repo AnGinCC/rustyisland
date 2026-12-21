@@ -492,6 +492,8 @@ struct IslandView {
     cal_has_feeds: bool,
     cal_events: Vec<CalOccurrence>,
     cal_selected: Option<CalDate>,
+    /// The Calendar tab shows the whole month instead of one week.
+    cal_month: bool,
     /// System battery, 12h/24h locale time, date, and calendar names.
     sysinfo: SysInfo,
     /// Countdown timer state machine.
@@ -764,6 +766,7 @@ impl IslandView {
             cal_has_feeds: false,
             cal_events: Vec::new(),
             cal_selected: None,
+            cal_month: false,
             sysinfo,
             timer: Timer::new(),
             timer_done_until: 0.0,
@@ -1399,6 +1402,7 @@ impl IslandView {
         match self.island.tab() {
             Tab::Notifications => self.feed.len(),
             Tab::Clipboard => self.clip_entries().len(),
+            Tab::Calendar if self.cal_month => 2,
             _ => 1,
         }
     }
@@ -2530,7 +2534,7 @@ impl IslandView {
                                             .child(
                                                 div()
                                                     .id("vol")
-                                                    .h(px(12.0 * k))
+                                                    .h(px(18.0 * k))
                                                     .w(px(88.0 * k))
                                                     .flex()
                                                     .items_center()
@@ -2562,6 +2566,11 @@ impl IslandView {
                                                         }
                                                     }))
                                                     .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                                        this.drag_vol = None;
+                                                        cx.notify();
+                                                    }))
+                                                    // Released outside the thin bar: without this the drag never ended and the slider froze.
+                                                    .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| {
                                                         this.drag_vol = None;
                                                         cx.notify();
                                                     })),
@@ -3574,6 +3583,69 @@ impl IslandView {
             }))
     }
 
+    /// The whole month as a grid of days (a dot marks a day with events); a click selects the day.
+    fn month_view(&self, selected: CalDate, today: CalDate, cx: &mut Context<Self>) -> impl IntoElement {
+        let k = self.layout.scale;
+        let p = self.pal;
+        let first = self.sysinfo.first_dow;
+        let mut col = div().flex().flex_col().gap(px(1.0 * k));
+        let mut head = div().flex().flex_row();
+        for i in 0..7u8 {
+            let name = &self.sysinfo.names.days_short[((first + i) % 7) as usize];
+            let short: String = name.chars().take(2).collect();
+            head = head.child(div().flex_1().flex().justify_center().text_size(px(9.0 * k)).text_color(rgb(p.dim)).child(short));
+        }
+        col = col.child(head);
+        for (w, week) in calendar::month_grid(selected, first).into_iter().enumerate() {
+            let mut row = div().flex().flex_row();
+            for (i, cell) in week.into_iter().enumerate() {
+                let Some(day) = cell else {
+                    row = row.child(div().flex_1().h(px(18.0 * k)));
+                    continue;
+                };
+                let is_sel = day == selected;
+                let is_today = day == today;
+                let has_evt = self.cal_events.iter().any(|e| e.day == day);
+                row = row.child(
+                    div()
+                        .id(("cal-m", w * 7 + i))
+                        .flex_1()
+                        .h(px(18.0 * k))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .child(
+                            div()
+                                .relative()
+                                .size(px(17.0 * k))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .font_family(self.mono_font.clone())
+                                .text_size(px(10.5 * k))
+                                .when(is_sel && is_today, |d| d.bg(rgb(ACCENT)).text_color(rgb(BADGE_FG)))
+                                .when(is_sel && !is_today, |d| d.bg(rgba(p.chip_on_bg)).text_color(rgb(p.chip_on_text)))
+                                .when(!is_sel && is_today, |d| d.border_1().border_color(rgb(ACCENT)).text_color(rgb(ACCENT)))
+                                .when(!is_sel && !is_today, |d| d.text_color(rgb(p.text)))
+                                .child(day.day.to_string())
+                                .when(has_evt, |d| {
+                                    d.child(div().absolute().bottom(px(0.0)).size(px(3.0 * k)).rounded_full().bg(rgb(ACCENT)))
+                                }),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.cal_selected = if day == today { None } else { Some(day) };
+                            cx.stop_propagation();
+                            cx.notify();
+                        })),
+                );
+            }
+            col = col.child(row);
+        }
+        col
+    }
+
     fn calendar_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let k = self.layout.scale;
         let p = self.pal;
@@ -3581,8 +3653,11 @@ impl IslandView {
         let selected = self.cal_selected.unwrap_or(today);
         let month_name =
             &self.sysinfo.names.months_full[(selected.month as usize).clamp(1, 12) - 1];
-        let prev_day = selected.add_days(-7);
-        let next_day = selected.add_days(7);
+        let (prev_day, next_day) = if self.cal_month {
+            (selected.add_months(-1), selected.add_months(1))
+        } else {
+            (selected.add_days(-7), selected.add_days(7))
+        };
 
         let header = div()
             .flex()
@@ -3633,6 +3708,19 @@ impl IslandView {
                                 cx.notify();
                             })),
                     )
+                    .child(self.chip_c(
+                        "cal-month",
+                        if self.cal_month { self.tr("Week") } else { self.tr("Month") },
+                        self.cal_month,
+                        cx,
+                        |t, _, cx| {
+                            t.cal_month = !t.cal_month;
+                            let now = t.now();
+                            let oh = (geometry::open_height(Tab::Calendar, t.rows_in_tab()) * t.layout.scale) as f64;
+                            t.oh.retarget(now, oh, Spring::OPEN);
+                            cx.notify();
+                        },
+                    ))
                     .when(selected != today, |d| {
                         d.child(self.chip_c(
                             "cal-today",
@@ -3729,6 +3817,12 @@ impl IslandView {
                     })),
             );
         }
+
+        let strip = if self.cal_month {
+            self.month_view(selected, today, cx).into_any_element()
+        } else {
+            strip.into_any_element()
+        };
 
         let day_events: Vec<&CalOccurrence> = self
             .cal_events

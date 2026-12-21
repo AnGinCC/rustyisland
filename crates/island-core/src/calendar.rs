@@ -117,6 +117,19 @@ pub fn week_strip(anchor: CalDate, first_dow: u8) -> [CalDate; 7] {
     std::array::from_fn(|i| start.add_days(i as i64))
 }
 
+/// The month of `anchor` as weeks of 7 (`first_dow`: `0 = Monday .. 6 = Sunday`): `None` pads the days of the neighbouring months.
+pub fn month_grid(anchor: CalDate, first_dow: u8) -> Vec<[Option<CalDate>; 7]> {
+    let first_of = CalDate { day: 1, ..anchor };
+    let lead = (i64::from(first_of.weekday_mon0()) - i64::from(first_dow % 7)).rem_euclid(7) as usize;
+    let days = days_in_month(anchor.year, anchor.month) as usize;
+    let mut cells: Vec<Option<CalDate>> = vec![None; lead];
+    cells.extend((0..days).map(|i| Some(first_of.add_days(i as i64))));
+    while cells.len() % 7 != 0 {
+        cells.push(None);
+    }
+    cells.chunks(7).map(|w| std::array::from_fn(|i| w[i])).collect()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum When {
     Day(CalDate),
@@ -751,6 +764,21 @@ fn parse_rule(v: &str) -> Option<Rule> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn month_grid_pads_to_whole_weeks() {
+        // December 2026 starts on a Tuesday and has 31 days.
+        let d = CalDate { year: 2026, month: 12, day: 21 };
+        let monday_first = month_grid(d, 0);
+        assert_eq!(monday_first.len(), 5);
+        assert_eq!(monday_first[0][0], None);
+        assert_eq!(monday_first[0][1], Some(CalDate { year: 2026, month: 12, day: 1 }));
+        assert_eq!(monday_first[4][3], Some(CalDate { year: 2026, month: 12, day: 31 }));
+        let sunday_first = month_grid(d, 6);
+        assert_eq!(sunday_first[0][2], Some(CalDate { year: 2026, month: 12, day: 1 }));
+        let n: usize = sunday_first.iter().flatten().flatten().count();
+        assert_eq!(n, 31);
+    }
+
     use super::*;
 
     fn d(y: i32, m: u8, day: u8) -> CalDate {

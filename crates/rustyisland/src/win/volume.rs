@@ -34,8 +34,13 @@ fn endpoint() -> Option<IAudioEndpointVolume> {
 
 pub fn set(v: f32) {
     unsafe {
-        if let Some(e) = endpoint() {
-            let _ = e.SetMasterVolumeLevelScalar(v.clamp(0.0, 1.0), &OWN_CONTEXT);
+        match endpoint() {
+            Some(e) => {
+                if let Err(err) = e.SetMasterVolumeLevelScalar(v.clamp(0.0, 1.0), &OWN_CONTEXT) {
+                    super::log::log(&format!("volume not set: {err}"));
+                }
+            }
+            None => super::log::log("volume not set: no default audio output"),
         }
     }
 }
