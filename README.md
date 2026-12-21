@@ -2,10 +2,12 @@
 
 A notch / pill / island for Windows, as a [rustyfiles](https://github.com/gelenmedya/rustyfiles) add-on.
 
-It sits at the top of the screen and opens when you hover it. Three things, done well:
+It sits at the top of the screen and opens when you hover it. Five things, done well:
 
-- **Notifications**: Windows toasts appear in the island instead of as pop-ups.
-- **Music**: what is playing, with cover art (click it to open the player app), play/pause, previous, next, seek bar with hover time, and volume slider (any app that shows up in Windows' media controls). A player filter in Settings whitelists or blacklists apps.
+- **Music**: what is playing, with cover art (click it to open the player app), play/pause, previous, next, song-colored seek bar with hover time, volume slider with click-to-mute, and a cover-blur toggle (any app that shows up in Windows' media controls). A player filter in Settings whitelists or blacklists apps.
+- **Calendar**: reads rustyfiles' cached calendar (`%APPDATA%\rustyfiles\calendar*.ics`) with a week strip and upcoming reminder display in the closed notch.
+- **Timer**: countdown timer with presets, quick adjustments, completion chime, and a compact mini-notch countdown while running.
+- **Notifications**: Windows toasts appear in the island with app icons instead of as pop-ups, and peek even while hidden in full screen, maximized, or Always hide mode.
 - **Clipboard**: a searchable history of copied text and images, with thumbnails and pins. Click an entry to copy it again.
 
 ## Screenshots
@@ -25,9 +27,11 @@ Open on hover:
 | Style | Notch (flush with the top edge) or Pill (floating, with a gap to the top edge) |
 | Backdrop | HyperGlass, Acrylic, Mica, and Mica Alt run through rustyfiles' live `rf-glass` engine with distinct frost/tint looks; Solid is plain opaque dark or light |
 | Size | 60 % to 160 % |
+| Idle notch | Off, Battery (icon + %), Time (follows Windows 12h/24h format), or Date; upcoming calendar reminders appear automatically from their reminder lead time |
 | Opening | on hover (with a delay you set) or on click |
-| Full screen | hides while a video or game is full screen; hovering the thin top strip reveals it smoothly |
-| Maximized | optionally hides while a window is maximized (off by default); top-strip hover reveals it smoothly |
+| Always hide | keeps the closed island hidden until you hover the top strip (notifications, OSD, and new-song flashes still show) |
+| Full screen | hides while a video or game is full screen; hovering the thin top strip reveals it smoothly, and notifications still peek |
+| Maximized | optionally hides while a window is maximized (off by default); top-strip hover reveals it smoothly, and notifications still peek |
 
 ## Notifications: turn Windows' pop-ups off
 
@@ -60,8 +64,18 @@ MIT licensed.
 
 ## Status
 
-0.3.5 is experimental: it builds in CI and its logic is unit-tested, but it has not been tested on a live Windows desktop
+0.4.0 is experimental: it builds in CI and its logic is unit-tested (113 tests), but it has not been tested on a live Windows desktop
 in this release.
+
+New in 0.4.0:
+- Added **Calendar** (reads `%APPDATA%\rustyfiles\calendar*.ics` with week strip and upcoming reminder peek) and **Timer** (presets, adjustments, chime, mini-notch countdown) tabs; removed tab-disabling Settings toggles so all five tabs stay available.
+- Added **Always hide** (hides at rest until hovering the top wake strip; launching again still opens Settings, and notifications/OSD/new-song flashes still show).
+- Added **Idle notch** selector (`Off`, `Battery`, `Time` following Windows 12h/24h format, `Date`) with automatic upcoming calendar reminders.
+- Added Music animations and typography polish (play/pause cover scale & brightness, horizontal cover flip and fade-up title/artist on track change, song-colored seekbar, filled transport glyphs, cover-blur toggle button, system-matched fonts).
+- Added external **Volume / Mute** (Core Audio callback) and **Brightness** OSD mini-islands.
+- Added concave top-left/top-right notch ears with album-edge color blending and a continuous 1 px border path (clamped cleanly during hide retraction).
+- Added notification app icon fallback resolution, quiet Action Center startup seeding, and smooth notification peeks even when hidden in full screen, maximized, or Always hide mode.
+- Fixed window viewport clipping at 120–130%+ scale by moving `SetWindowPos` into an async GPUI task so bounds updates replay cleanly without re-entrant borrow errors.
 
 New in 0.3.x (0.3.5 brings back the music player filter as a dedicated Settings page — whitelist or blacklist apps — and tidies the Settings rows; 0.3.4 made long titles scroll like Spotify's — a hover starts one round trip that carries on without the pointer, rests at the end, comes back at the same speed, and holds still when the pointer returns — and cut the window to exactly the island's shape so no dark line shows under the rim; 0.3.3 fixed startup horizontal alignment, lower corner edge halo/gap, Show Desktop / 3-finger swipe down interference, and volume slider centering; 0.3.2 moved Notch/Pill buttons between Size and Quit and added "Mini player on new song"):
 - Fixed the opaque white background across all themes by opening the overlay window directly without `gpui_component`'s `Root` wrapper.
