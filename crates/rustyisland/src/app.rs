@@ -455,6 +455,8 @@ struct IslandView {
     drag_seek: Option<f32>,
     notif_scroll: ScrollHandle,
     clip_scroll: ScrollHandle,
+    settings_scroll: ScrollHandle,
+    pin_hover: bool,
     seek_hover: Option<f32>,
     /// Briefly show the mini bar when the song changes.
     mini_flash: f64,
@@ -732,6 +734,8 @@ impl IslandView {
             drag_seek: None,
             notif_scroll: ScrollHandle::new(),
             clip_scroll: ScrollHandle::new(),
+            settings_scroll: ScrollHandle::new(),
+            pin_hover: false,
             seek_hover: None,
             mini_flash: 0.0,
             last_sig: None,
@@ -1984,12 +1988,31 @@ impl IslandView {
                     .rounded_full()
                     .cursor_pointer()
                     .bg(rgb(if pinned { ACCENT } else { 0x6b4a14 }))
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        this.pin_hover = *hovered;
+                        cx.notify();
+                    }))
                     .on_click(cx.listener(|this, _, _, cx| {
                         let now = this.now();
                         this.island.toggle_pin(now);
                         cx.notify();
                     })),
             )
+            .when(self.pin_hover, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left(px(14.0 * k))
+                        .top(px(4.0 * k))
+                        .px(px(6.0 * k))
+                        .py(px(1.5 * k))
+                        .rounded_md()
+                        .bg(rgba(self.pal.chip_off_bg))
+                        .text_size(px(10.5 * k))
+                        .text_color(rgb(self.pal.dim))
+                        .child(if pinned { self.tr("Unpin: let it close") } else { self.tr("Pin: keep it open") }),
+                )
+            })
             .child(icons)
             .when(show_palette, |d| {
                 d.child(
@@ -2872,13 +2895,15 @@ impl IslandView {
                     .on_click(cx.listener(|this, _, window, cx| this.begin_search(window, cx)))
             });
 
-        let mut list = div().flex().flex_col().gap(px(3.0 * k));
+        let card = self.settings.clip_layout == ClipLayout::Card;
+        let mut list = div().flex().flex_col().gap(px(if card { 5.0 } else { 3.0 } * k));
         for e in entries.iter().take(200) {
             let (id, text, pinned, img_meta) = (e.id, e.text.clone(), e.pinned, e.image);
-            let row_h = if img_meta.is_some() {
-                44.0 * k
-            } else {
-                32.0 * k
+            let row_h = match (img_meta.is_some(), card) {
+                (true, true) => 62.0 * k,
+                (true, false) => 44.0 * k,
+                (false, true) => 56.0 * k,
+                (false, false) => 32.0 * k,
             };
             let thumb = img_meta
                 .and_then(|m| self.clip_images.get(&m.hash))
@@ -2945,10 +2970,11 @@ impl IslandView {
                 div()
                     .flex_1()
                     .min_w(px(0.0))
-                    .truncate()
+                    .when(!card, |d| d.truncate())
+                    .when(card, |d| d.line_clamp(3).text_size(px(11.5 * k)))
                     .text_size(px(12.0 * k))
                     .text_color(rgb(p.text))
-                    .child(preview(&text, 64))
+                    .child(preview(&text, if card { 180 } else { 64 }))
                     .into_any_element()
             };
 
@@ -2964,6 +2990,7 @@ impl IslandView {
                     .gap(px(4.0 * k))
                     .rounded_lg()
                     .cursor_pointer()
+                    .when(card, |d| d.bg(rgba(p.card)).py(px(4.0 * k)))
                     .hover(|s| s.bg(rgba(p.hover)))
                     .child(body_el)
                     .child(
@@ -3251,6 +3278,12 @@ impl IslandView {
                 },
             ));
         }
+        let mut clip_row = div().flex().flex_row().items_center().gap(px(4.0 * k)).child(
+            div().text_size(px(10.5 * k)).text_color(rgb(p.dim)).mr(px(2.0 * k)).child(self.tr("Clipboard")),
+        );
+        for (id, label, l) in [("cl-list", self.tr("List"), ClipLayout::List), ("cl-card", self.tr("Cards"), ClipLayout::Card)] {
+            clip_row = clip_row.child(self.chip_c(id, label, s.clip_layout == l, cx, move |t, w, cx| t.edit(w, cx, |s| s.clip_layout = l)));
+        }
         let mut backdrops = div().flex().flex_row().gap(px(3.0 * k));
         for (id, label, b) in [
             ("bd-glass", self.tr("HyperGlass"), Backdrop::HyperGlass),
@@ -3282,12 +3315,10 @@ impl IslandView {
                 cx,
                 |t, w, cx| t.edit(w, cx, |s| s.style = Style::Pill),
             ));
-        div()
-            .flex_1()
+        let page = div()
             .flex()
             .flex_col()
-            .justify_between()
-            .gap(px(4.0 * k))
+            .gap(px(7.0 * k))
             .child(
                 div()
                     .flex()
@@ -3297,6 +3328,7 @@ impl IslandView {
                     .child(right),
             )
             .child(idle_row)
+            .child(clip_row)
             .child(backdrops)
             .child(
                 div()
@@ -3359,8 +3391,8 @@ impl IslandView {
                         cx,
                         |_, _, cx| cx.quit(),
                     )),
-            )
-            .into_any_element()
+            );
+        self.scrolled("settings-scroll", &self.settings_scroll, page).into_any_element()
     }
 
     /// Settings sub-page: which media players the island shows. `music_filter` picks the mode and
@@ -3966,6 +3998,36 @@ impl IslandView {
             );
         }
         div().flex_1().flex().flex_col().justify_between().gap(px(6.0 * k)).child(main_row).child(laps)
+    }
+
+    /// Right click anywhere on the island: Settings, pin, quit.
+    fn context_menu(&mut self, cx: &mut Context<Self>) {
+        let Some(h) = self.hwnd else { return };
+        let pinned = self.island.pinned();
+        let items = vec![
+            (1, self.tr("Settings")),
+            (2, if pinned { self.tr("Unpin: let it close") } else { self.tr("Pin: keep it open") }),
+            (0, String::new()),
+            (3, self.tr("Exit")),
+        ];
+        match win::window::popup_menu(h, &items) {
+            Some(1) => {
+                let now = self.now();
+                self.island.pointer(now, true);
+                self.island.click(now);
+                self.island.select_tab(Tab::Settings);
+            }
+            Some(2) => {
+                let now = self.now();
+                self.island.toggle_pin(now);
+            }
+            Some(3) => {
+                cx.quit();
+                return;
+            }
+            _ => {}
+        }
+        cx.notify();
     }
 
     fn timer_countdown(&self, now: f64, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4672,6 +4734,7 @@ impl Render for IslandView {
             .rounded_br(px(bottom))
             .overflow_hidden()
             .text_size(px(12.5 * k))
+            .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| this.context_menu(cx)))
             .on_click(cx.listener(|this, _, _, cx| {
                 if this.island.mode() == Mode::Peek {
                     if let Some(id) = this.feed.latest().map(|n| n.id) {

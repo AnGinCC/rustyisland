@@ -285,3 +285,32 @@ pub fn placement(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
 }
 
 use windows::Win32::UI::WindowsAndMessaging::ShowWindow;
+
+/// A native popup menu at the pointer (it can leave the island's shape, which clips everything we draw). `items` are
+/// `(id, label)`, id 0 is a separator. Returns the chosen id, `None` when dismissed. Blocks until the menu closes.
+pub fn popup_menu(hwnd: HWND, items: &[(u32, String)]) -> Option<u32> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, MF_SEPARATOR, MF_STRING, PostMessageW, TPM_RETURNCMD,
+        TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_NULL,
+    };
+    unsafe {
+        let menu = CreatePopupMenu().ok()?;
+        for (id, label) in items {
+            if *id == 0 {
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
+                continue;
+            }
+            let wide: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
+            let _ = AppendMenuW(menu, MF_STRING, *id as usize, windows::core::PCWSTR(wide.as_ptr()));
+        }
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        // A menu closes when you click elsewhere only if its owner is the foreground window.
+        set_focusable(hwnd, true);
+        let cmd = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, pt.x, pt.y, hwnd, None);
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        set_focusable(hwnd, false);
+        let _ = DestroyMenu(menu);
+        (cmd.0 != 0).then_some(cmd.0 as u32)
+    }
+}
