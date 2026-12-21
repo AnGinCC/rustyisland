@@ -285,13 +285,23 @@ impl Island {
         self.leave_since = None;
     }
 
+    fn hover_delay_for(&self) -> f64 {
+        // Hold a peeking notification steady briefly on hover so clicking it lands cleanly before expanding.
+        const PEEK_HOVER_DELAY: f64 = 0.75;
+        if self.mode == Mode::Peek {
+            self.timing.hover_delay.max(PEEK_HOVER_DELAY)
+        } else {
+            self.timing.hover_delay
+        }
+    }
+
     /// Does what is due at `now`.
     pub fn tick(&mut self, now: f64) {
         if !self.visible() {
             return;
         }
         if let Some(t) = self.hover_since {
-            if self.mode != Mode::Open && now >= t + self.timing.hover_delay {
+            if self.mode != Mode::Open && now >= t + self.hover_delay_for() {
                 self.open();
             }
         }
@@ -317,7 +327,7 @@ impl Island {
         let mut next: Option<f64> = None;
         let mut offer = |t: f64| next = Some(next.map_or(t, |n: f64| n.min(t)));
         if let (Some(t), true) = (self.hover_since, self.mode != Mode::Open) {
-            offer(t + self.timing.hover_delay);
+            offer(t + self.hover_delay_for());
         }
         if let (Some(t), true) = (self.leave_since, self.mode == Mode::Open && !self.pinned) {
             offer(t + self.timing.close_delay);
@@ -637,8 +647,20 @@ mod tests {
     fn deadline_is_the_earliest_of_several() {
         let mut i = island();
         i.notification(0.0); // peek until 5
-        i.pointer(1.0, true); // hover until 1.18
-        assert_eq!(i.next_deadline(), Some(1.18));
+        i.pointer(1.0, true); // peek hover holds steady until 1.75
+        assert_eq!(i.next_deadline(), Some(1.75));
+    }
+
+    #[test]
+    fn hovering_a_peek_holds_steady_to_click_then_opens_notifications() {
+        let mut i = island();
+        i.notification(0.0);
+        i.pointer(1.0, true);
+        i.tick(1.3);
+        assert_eq!(i.mode(), Mode::Peek, "peek stays steady long enough to click");
+        i.tick(1.75);
+        assert_eq!(i.mode(), Mode::Open);
+        assert_eq!(i.tab(), Tab::Notifications);
     }
 
     #[test]
