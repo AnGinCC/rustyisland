@@ -16,7 +16,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gpui_kit::assets::{IconName, IconNamed};
+use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use island_core::calendar::{self, CalDate, CalOccurrence};
@@ -884,10 +884,10 @@ impl IslandView {
                     let sig = self.current_row().map(|r| (r.app.clone(), r.title.clone(), r.artist.clone()));
                     if sig != self.last_sig {
                         if self.media_seen && sig.is_some() {
-                            self.prev_cover = prev_cover;
-                            if let Some(pc) = &self.prev_cover {
+                            if let Some(pc) = &prev_cover {
                                 self.keep_img(pc);
                             }
+                            self.prev_cover = prev_cover;
                             self.track_anim = Anim::new(0.0, Spring::new(18.0, 0.92));
                             self.track_anim.retarget(now, 1.0, Spring::new(18.0, 0.92));
                             if self.settings.mini_on_change && !self.island.hidden_by_fullscreen() {
