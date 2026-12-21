@@ -310,6 +310,7 @@ struct IslandView {
     cover_mon: Arc<Mutex<Rect>>,
     scale: f32,
     hwnd: Option<HWND>,
+    pending_place: Option<(i32, i32, i32, i32)>,
     theme: Option<bool>,
     dark: bool,
     pal: Pal,
@@ -535,6 +536,7 @@ impl IslandView {
             cover_mon,
             scale,
             hwnd,
+            pending_place: None,
             theme,
             dark,
             pal: palette(dark),
@@ -604,7 +606,7 @@ impl IslandView {
             mq_active: Cell::new(false),
             settings,
         };
-        this.place_window();
+        this.place_window(cx);
         this.apply_backdrop(window, cx);
         this
     }
@@ -621,11 +623,11 @@ impl IslandView {
         let ws = window.scale_factor();
         if (ws - self.scale).abs() > 0.001 {
             let m = self.mon_phys;
-            self.set_monitor(m, ws);
+            self.set_monitor(m, ws, cx);
         }
 
         let mut changed = self.drain(now, window, cx);
-        if self.place_window() {
+        if self.place_window(cx) {
             self.region = [i32::MIN; 8];
             changed = true;
         }
@@ -668,7 +670,7 @@ impl IslandView {
             && self.island.mode() == Mode::Closed
             && cursor.is_some_and(|c| c.0 < self.mon_phys.left || c.0 >= self.mon_phys.right || c.1 < self.mon_phys.top || c.1 >= self.mon_phys.bottom)
         {
-            if self.follow_pointer(cursor.unwrap_or((0, 0))) {
+            if self.follow_pointer(cursor.unwrap_or((0, 0)), cx) {
                 changed = true;
                 let s = self.scale;
                 if let Some((x, y)) = cursor {
@@ -1119,17 +1121,17 @@ impl IslandView {
         RectF::new(l.window.x + r.x, l.window.y + r.y, r.w, r.h)
     }
 
-    fn follow_pointer(&mut self, cursor: (i32, i32)) -> bool {
+    fn follow_pointer(&mut self, cursor: (i32, i32), cx: &mut Context<Self>) -> bool {
         let Some((rect, scale)) = win::window::monitor_at(cursor.0, cursor.1) else { return false };
         let rect = Rect::new(rect.0, rect.1, rect.2, rect.3);
         if rect == self.mon_phys || cursor.1 > rect.top + 4 {
             return false;
         }
-        self.set_monitor(rect, scale);
+        self.set_monitor(rect, scale, cx);
         true
     }
 
-    fn set_monitor(&mut self, rect: Rect, scale: f32) {
+    fn set_monitor(&mut self, rect: Rect, scale: f32, cx: &mut Context<Self>) {
         self.mon_phys = rect;
         *self.cover_mon.lock().unwrap_or_else(|e| e.into_inner()) = rect;
         self.scale = scale;
@@ -1141,25 +1143,38 @@ impl IslandView {
         );
         self.layout = geometry::layout(self.settings.style, self.settings.size_percent, self.settings.pill_gap, self.monitor);
         self.region = [i32::MIN; 8];
-        self.place_window();
+        self.pending_place = None;
+        self.place_window(cx);
         if let Some(h) = self.hwnd {
             win::window::force_topmost(h);
         }
     }
 
-    fn place_window(&self) -> bool {
+    fn place_window(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(h) = self.hwnd else { return false };
         let (w, scale) = (self.layout.window, self.scale);
         let (pw, ph) = ((w.w * scale).round() as i32, (w.h * scale).round() as i32);
         let m = self.mon_phys;
         let x = m.left + ((m.right - m.left) - pw) / 2;
-        match win::window::placement(h) {
-            Some(cur) if cur == (x, m.top, pw, ph) => false,
-            _ => {
-                win::window::place(h, x, m.top, pw, ph);
-                true
-            }
+        let target = (x, m.top, pw, ph);
+        if win::window::placement(h) == Some(target) || self.pending_place == Some(target) {
+            return false;
         }
+        self.pending_place = Some(target);
+        let hwnd_val = h.0 as isize;
+        // Run SetWindowPos in a GPUI task so rf-gpui's TaskGuard queues WM_GPUI_REPLAY_BOUNDS instead of hitting a re-entrant borrow.
+        cx.spawn(async move |this, cx| {
+            win::window::place(HWND(hwnd_val as *mut _), target.0, target.1, target.2, target.3);
+            let _ = this.update(cx, |this, cx| {
+                if this.pending_place == Some(target) {
+                    this.pending_place = None;
+                }
+                this.region = [i32::MIN; 8];
+                cx.notify();
+            });
+        })
+        .detach();
+        true
     }
 
     fn edit(&mut self, window: &mut Window, cx: &mut Context<Self>, f: impl FnOnce(&mut Settings)) {
@@ -1202,7 +1217,10 @@ impl IslandView {
         if (s.style, s.size_percent, s.pill_gap) != (before.style, before.size_percent, before.pill_gap) {
             self.layout = geometry::layout(s.style, s.size_percent, s.pill_gap, self.monitor);
             self.region = [i32::MIN; 8];
-            self.place_window();
+            self.pending_place = None;
+            self.place_window(cx);
+            let oh_to = (geometry::open_height(self.island.tab(), self.rows_in_tab()) * self.layout.scale) as f64;
+            self.oh.retarget(self.now(), oh_to, Spring::OPEN);
         }
         cx.notify();
     }
@@ -2157,7 +2175,7 @@ impl IslandView {
         div()
             .id(id)
             .flex_none()
-            .px(px(7.0 * k))
+            .px(px(6.0 * k))
             .py(px(2.5 * k))
             .rounded_md()
             .cursor_pointer()
