@@ -1,6 +1,8 @@
 //! Everything that talks to Windows. Only built on Windows; the logic it feeds lives in `island-core`.
 
 pub mod appicon;
+pub mod brightness;
+pub mod calendar;
 pub mod clipboard;
 pub mod cover;
 pub mod image;
@@ -9,10 +11,12 @@ pub mod log;
 pub mod media;
 pub mod owner;
 pub mod startup;
+pub mod sysinfo;
 pub mod toasts;
 pub mod volume;
 pub mod window;
 
+use island_core::calendar::CalOccurrence;
 use island_core::cover::Cover;
 use island_core::notifications::Notif;
 
@@ -20,10 +24,27 @@ use island_core::notifications::Notif;
 pub enum Event {
     Clip(String),
     ClipImage(clipboard::ClipImage),
-    /// A toast, and the picture of the app that sent it.
-    Toast(Notif, Option<std::sync::Arc<image::Raw>>),
-    /// The speakers' volume, 0 to 1.
-    Volume(f32),
+    /// A toast, its app icon, and whether it should trigger a peek banner (false for startup seed).
+    Toast {
+        notif: Notif,
+        icon: Option<std::sync::Arc<image::Raw>>,
+        peek: bool,
+    },
+    /// The speakers' volume (0 to 1), mute state, and whether an external change triggered it (for OSD).
+    Volume {
+        level: f32,
+        muted: bool,
+        external: bool,
+    },
+    /// Display brightness changed externally (0 to 1).
+    Brightness(f32),
+    /// System battery, locale 12h/24h time, date, and calendar names.
+    SysInfo(sysinfo::SysInfo),
+    /// Rusty calendar `.ics` feed snapshot.
+    Calendar {
+        has_feeds: bool,
+        occurrences: Vec<CalOccurrence>,
+    },
     /// Windows refused (or allowed) reading notifications.
     ToastAccess(bool),
     Media(Vec<media::Row>),
@@ -36,7 +57,7 @@ pub enum Event {
 
 use std::sync::atomic::AtomicBool;
 
-/// The settings' switches, read by the background threads: a feature that is off does not even look.
+/// Kept always-on since tabs cannot be disabled; retained for background worker compatibility.
 pub static CLIPBOARD_ON: AtomicBool = AtomicBool::new(true);
 pub static TOASTS_ON: AtomicBool = AtomicBool::new(true);
 pub static MUSIC_ON: AtomicBool = AtomicBool::new(true);

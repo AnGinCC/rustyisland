@@ -27,6 +27,10 @@ pub struct Row {
     /// The cover (full size, at most 256 px) and a soft blurred copy of it for the background wash.
     pub cover: Option<Arc<Raw>>,
     pub blur: Option<Arc<Raw>>,
+    /// Dominant luminous RGB (`0xRRGGBB`) extracted from the cover for tinting the seekbar.
+    pub accent: Option<u32>,
+    /// Top-left and top-right RGB colors of the blurred wash for seamless concave notch ears.
+    pub edge_colors: Option<(u32, u32)>,
     /// The player's own icon.
     pub icon: Option<Arc<Raw>>,
 }
@@ -41,6 +45,8 @@ pub enum Cmd {
     Seek(String, f64),
     /// 0 to 1.
     Volume(f32),
+    /// Toggle/set master speaker mute.
+    Mute(bool),
     /// Focus / open the player app.
     Activate(String),
 }
@@ -55,7 +61,7 @@ fn find(mgr: &Manager, app: &str) -> Option<Session> {
     mgr.GetSessions().ok()?.into_iter().find(|s| s.SourceAppUserModelId().map(|a| a.to_string()).as_deref() == Ok(app))
 }
 
-type Cover = (Option<Arc<Raw>>, Option<Arc<Raw>>);
+type Cover = (Option<Arc<Raw>>, Option<Arc<Raw>>, Option<u32>, Option<(u32, u32)>);
 
 /// What the thread remembers between two reads: a cover is decoded once per song, an icon once per player.
 #[derive(Default)]
@@ -88,9 +94,11 @@ fn read(mgr: &Manager, clock: &Instant, cache: &mut Cache) -> Vec<Row> {
             let bytes = props.as_ref().and_then(|p| p.Thumbnail().ok()).and_then(|t| image::read_stream(&t));
             let cover = bytes.as_deref().and_then(|b| image::decode(b, 256));
             let blur = bytes.as_deref().and_then(image::tiny);
-            cache.covers.insert(key.clone(), (cover, blur));
+            let accent = bytes.as_deref().and_then(image::accent);
+            let edge_colors = blur.as_deref().and_then(image::edge_colors);
+            cache.covers.insert(key.clone(), (cover, blur, accent, edge_colors));
         }
-        let (cover, blur) = cache.covers.get(&key).cloned().unwrap_or((None, None));
+        let (cover, blur, accent, edge_colors) = cache.covers.get(&key).cloned().unwrap_or((None, None, None, None));
         let icon = cache.icons.entry(app.clone()).or_insert_with(|| super::appicon::for_app(&app)).clone();
         let playing = s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).map(|st| st == Status::Playing).unwrap_or(false);
         let (mut position, mut duration) = (0.0, 0.0);
@@ -117,7 +125,7 @@ fn read(mgr: &Manager, clock: &Instant, cache: &mut Cache) -> Vec<Row> {
         if entry.0 != playing {
             *entry = (playing, now);
         }
-        rows.push(Row { app, title, artist, playing, position, duration, since: entry.1, cover, blur, icon });
+        rows.push(Row { app, title, artist, playing, position, duration, since: entry.1, cover, blur, accent, edge_colors, icon });
     }
     rows
 }
@@ -133,6 +141,7 @@ fn rows_changed(prev: &[Row], next: &[Row], elapsed: f64) -> bool {
             || a.artist != b.artist
             || a.playing != b.playing
             || (a.duration - b.duration).abs() > 0.5
+            || a.accent != b.accent
             || a.cover.as_ref().map(Arc::as_ptr) != b.cover.as_ref().map(Arc::as_ptr)
             || a.icon.as_ref().map(Arc::as_ptr) != b.icon.as_ref().map(Arc::as_ptr)
         {
@@ -155,7 +164,6 @@ pub fn spawn(tx: Tx) -> mpsc::Sender<Cmd> {
         let mut cache = Cache::default();
         let mut last_rows: Vec<Row> = Vec::new();
         let mut last_sent = Instant::now();
-        let mut last_vol: Option<f32> = None;
         let mut first = true;
         loop {
             // a command is carried out at once; with none, the sessions are checked once a second
@@ -188,7 +196,9 @@ pub fn spawn(tx: Tx) -> mpsc::Sender<Cmd> {
                 }
                 Ok(Cmd::Volume(v)) => {
                     super::volume::set(v);
-                    last_vol = Some(v);
+                }
+                Ok(Cmd::Mute(muted)) => {
+                    super::volume::set_mute(muted);
                 }
                 Ok(Cmd::Pause(apps)) => {
                     for app in apps {
@@ -221,12 +231,6 @@ pub fn spawn(tx: Tx) -> mpsc::Sender<Cmd> {
                 last_sent = Instant::now();
                 if tx.send(Event::Media(Vec::new())).is_err() {
                     return;
-                }
-            }
-            if let Some(v) = super::volume::get() {
-                if last_vol.is_none_or(|prev| (v - prev).abs() > 0.005) {
-                    last_vol = Some(v);
-                    let _ = tx.send(Event::Volume(v));
                 }
             }
         }

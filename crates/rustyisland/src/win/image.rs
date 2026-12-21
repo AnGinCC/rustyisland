@@ -53,3 +53,21 @@ pub fn tiny(bytes: &[u8]) -> Option<Arc<Raw>> {
     let blurred = image::imageops::blur(&small, 5.0);
     Some(Arc::new(to_raw(image::DynamicImage::ImageRgba8(blurred))))
 }
+
+/// Extracts a luminous accent RGB (`0xRRGGBB`) from encoded album artwork for tinting the seekbar.
+pub fn accent(bytes: &[u8]) -> Option<u32> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let small = img.thumbnail(32, 32).to_rgba8();
+    let (w, h) = small.dimensions();
+    island_core::color::accent_from_rgba(w, h, small.as_raw())
+}
+
+/// Top-left and top-right RGB colors of a blurred cover `Raw` for seamless concave notch ears.
+pub fn edge_colors(blur: &Raw) -> Option<(u32, u32)> {
+    island_core::color::top_edge_colors_bgra(blur.w, blur.h, &blur.bgra)
+}
+
+/// True when an icon image has non-empty dimensions and at least one visible pixel.
+pub fn has_visible_pixels(raw: &Raw) -> bool {
+    raw.w > 0 && raw.h > 0 && raw.bgra.chunks_exact(4).any(|px| px[3] > 16)
+}

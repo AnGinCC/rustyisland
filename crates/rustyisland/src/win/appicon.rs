@@ -22,7 +22,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Shell::{
     AO_NONE, ApplicationActivationManager, IApplicationActivationManager, IShellItemImageFactory, SHCreateItemFromParsingName,
-    SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW, SIIGBF_ICONONLY, ShellExecuteW,
+    SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, DestroyIcon, EnumChildWindows, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetIconInfo, GetWindow,
@@ -31,11 +31,21 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR, w};
 
-use super::image::{Raw, decode, read_stream};
+use super::image::{Raw, decode, has_visible_pixels, read_stream};
 
 /// By Windows' name for the program (an AppUserModelID such as `Spotify.exe`, `Chrome`, `Microsoft.ZuneMusic_8wekyb3d8bbwe!App`).
 pub fn for_app(id: &str) -> Option<Arc<Raw>> {
     packaged(id).or_else(|| shell_icon(id)).or_else(|| from_exe(id))
+}
+
+/// Readable fallback app name derived from an AUMID when `DisplayName()` is empty or an unresolved resource string.
+pub fn app_display_fallback(aumid: &str) -> String {
+    let tail = aumid.rsplit(['\\', '/']).next().unwrap_or(aumid);
+    let head = tail.split('!').next().unwrap_or(tail);
+    let base = head.split('_').next().unwrap_or(head);
+    let clean = base.strip_suffix(".exe").or_else(|| base.strip_suffix(".EXE")).unwrap_or(base);
+    let name = clean.rsplit('.').next().unwrap_or(clean).trim();
+    if name.is_empty() { "App".to_string() } else { name.to_string() }
 }
 
 /// Normalizes an AppUserModelID or exe path down to the expected lowercase `<name>.exe` basename.
@@ -67,17 +77,24 @@ fn candidate_exe(id: &str) -> String {
 fn packaged(id: &str) -> Option<Arc<Raw>> {
     let info = AppInfo::GetFromAppUserModelId(&HSTRING::from(id)).ok()?;
     let logo = info.DisplayInfo().ok()?.GetLogo(Size { Width: 64.0, Height: 64.0 }).ok()?;
-    decode(&read_stream(&logo)?, 96)
+    let raw = decode(&read_stream(&logo)?, 96)?;
+    has_visible_pixels(&raw).then_some(raw)
 }
 
 fn shell_icon(id: &str) -> Option<Arc<Raw>> {
     unsafe {
         let parsing = format!("shell:AppsFolder\\{id}");
         let factory: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(parsing), None::<&IBindCtx>).ok()?;
-        let hbm: HBITMAP = factory.GetImage(SIZE { cx: 64, cy: 64 }, SIIGBF_ICONONLY).ok()?;
-        let out = bitmap_pixels(hbm);
-        let _ = DeleteObject(hbm.into());
-        out
+        for flags in [SIIGBF_ICONONLY, SIIGBF_BIGGERSIZEOK] {
+            if let Ok(hbm) = factory.GetImage(SIZE { cx: 64, cy: 64 }, flags) {
+                let out = bitmap_pixels(hbm);
+                let _ = DeleteObject(hbm.into());
+                if let Some(raw) = out.filter(|r| has_visible_pixels(r)) {
+                    return Some(raw);
+                }
+            }
+        }
+        None
     }
 }
 

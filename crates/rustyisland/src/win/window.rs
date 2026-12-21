@@ -12,8 +12,9 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, HRGN, MONITOR_DEFAULTTONEAREST,
-    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow, OffsetRgn, RGN_AND, RGN_OR, SetWindowRgn,
+    ClientToScreen, CombineRgn, CreateEllipticRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, HRGN,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow, OffsetRgn, RGN_AND,
+    RGN_DIFF, RGN_OR, SetWindowRgn,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -156,8 +157,9 @@ pub fn cursor() -> Option<(i32, i32)> {
 }
 
 /// Clips the window to the island's exact rounded shape (physical px, client coordinates).
+/// When `ear > 0 && top == 0`, adds outward-flared concave top-left & top-right notch ears.
 /// Uses `bRedraw = false` so setting the region never forces synchronous GDI repaints while animating or typing.
-pub fn set_region(hwnd: HWND, x0: i32, y0: i32, x1: i32, y1: i32, top: i32, bottom: i32) {
+pub fn set_region(hwnd: HWND, x0: i32, y0: i32, x1: i32, y1: i32, top: i32, bottom: i32, ear: i32) {
     unsafe {
         let w = (x1 - x0).max(1);
         let h = (y1 - y0).max(1);
@@ -179,6 +181,21 @@ pub fn set_region(hwnd: HWND, x0: i32, y0: i32, x1: i32, y1: i32, top: i32, bott
         let lower = part(bottom, mid, y1);
         let _ = CombineRgn(Some(upper), Some(upper), Some(lower), RGN_OR);
         let _ = DeleteObject(lower.into());
+        if ear > 0 && top == 0 {
+            let ear_l = CreateRectRgn(x0 - ear, y0, x0 + 1, y0 + ear);
+            let cut_l = CreateEllipticRgn(x0 - 2 * ear, y0, x0, y0 + 2 * ear);
+            let _ = CombineRgn(Some(ear_l), Some(ear_l), Some(cut_l), RGN_DIFF);
+            let _ = DeleteObject(cut_l.into());
+            let _ = CombineRgn(Some(upper), Some(upper), Some(ear_l), RGN_OR);
+            let _ = DeleteObject(ear_l.into());
+
+            let ear_r = CreateRectRgn(x1 - 1, y0, x1 + ear, y0 + ear);
+            let cut_r = CreateEllipticRgn(x1, y0, x1 + 2 * ear, y0 + 2 * ear);
+            let _ = CombineRgn(Some(ear_r), Some(ear_r), Some(cut_r), RGN_DIFF);
+            let _ = DeleteObject(cut_r.into());
+            let _ = CombineRgn(Some(upper), Some(upper), Some(ear_r), RGN_OR);
+            let _ = DeleteObject(ear_r.into());
+        }
         let (dx, dy) = client_origin_in_window(hwnd);
         if dx != 0 || dy != 0 {
             let _ = OffsetRgn(upper, dx, dy);

@@ -5725,6 +5725,7 @@ dependencies = [
  "raw-window-handle",
  "rf-glass",
  "windows",
+ "windows-core",
 ]
 
 [[package]]

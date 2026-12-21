@@ -114,9 +114,9 @@ impl Island {
         self.revealed
     }
 
-    /// Shown: nothing hides it, the pointer revealed it on the wake strip, or it is pinned (the pin beats a full-screen program).
+    /// Shown: nothing hides it, the pointer revealed it on the wake strip, a notification is peeking, or it is pinned.
     pub fn visible(&self) -> bool {
-        self.pinned || self.revealed || !self.hidden()
+        self.pinned || self.revealed || self.mode == Mode::Peek || !self.hidden()
     }
 
     pub fn target(&self) -> Target {
@@ -219,11 +219,8 @@ impl Island {
         }
     }
 
-    /// A new notification: a closed island peeks at it; an open one just keeps showing (its list grows).
+    /// A new notification: peeks even while hidden (fullscreen or maximized); an open island just keeps showing (its list grows).
     pub fn notification(&mut self, now: f64) {
-        if !self.visible() {
-            return;
-        }
         match self.mode {
             Mode::Closed | Mode::Peek => {
                 self.mode = Mode::Peek;
@@ -440,14 +437,41 @@ mod tests {
     }
 
     #[test]
-    fn hidden_without_the_pointer_still_ignores_everything() {
+    fn hidden_without_the_pointer_still_ignores_click_and_pin() {
         let mut i = Island::new(Timing { hide_on_fullscreen: true, ..Timing::default() });
         i.fullscreen(true);
-        i.notification(1.0);
-        i.tick(10.0);
+        i.click(1.0);
+        i.toggle_pin(1.5);
         assert_eq!(i.mode(), Mode::Closed);
         assert!(!i.visible());
         assert_eq!(i.next_deadline(), None);
+    }
+
+    #[test]
+    fn notification_peeks_over_fullscreen_and_maximized_then_hides() {
+        for is_fullscreen in [true, false] {
+            let mut i = Island::new(Timing {
+                hide_on_fullscreen: true,
+                hide_on_maximized: true,
+                ..Timing::default()
+            });
+            if is_fullscreen {
+                i.fullscreen(true);
+            } else {
+                i.maximized(true);
+            }
+            assert!(!i.visible());
+            i.notification(1.0);
+            assert_eq!(i.mode(), Mode::Peek);
+            assert!(i.visible(), "notification peek shows even while hidden");
+            assert_eq!(i.next_deadline(), Some(6.0));
+            i.tick(5.9);
+            assert_eq!(i.mode(), Mode::Peek);
+            assert!(i.visible());
+            i.tick(6.0);
+            assert_eq!(i.mode(), Mode::Closed);
+            assert!(!i.visible(), "returns to hidden once peek finishes");
+        }
     }
 
     #[test]
