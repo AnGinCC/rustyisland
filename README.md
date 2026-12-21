@@ -12,11 +12,11 @@ It sits at the top of the screen and opens when you hover it. Three things, done
 
 Closed, flush with the top edge:
 
-![rustyisland notch, closed](docs/img/notch-closed.png)
+<img width="435" height="59" alt="image" src="https://github.com/user-attachments/assets/ab251926-5905-476f-88ec-67935e9ded43" />
 
 Open on hover:
 
-![rustyisland island, open](docs/img/notch-open.png)
+<img width="680" height="281" alt="image" src="https://github.com/user-attachments/assets/50745671-f95f-43cf-b38c-b646fe2c8b56" />
 
 ## Look
 
