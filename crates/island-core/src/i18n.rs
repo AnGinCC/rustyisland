@@ -263,9 +263,18 @@ fn interpolate(template: &str, args: &[Arg<'_>]) -> String {
         };
         let name = &after_open[..close];
         if name.is_empty() {
-            match args.get(positional) {
-                Some(Arg::Pos(value)) => output.push_str(value),
-                _ => output.push_str("{}"),
+            // Positional slots consume only `Arg::Pos` entries; named args must not shift the index,
+            // otherwise `"{month_name} {}"` with [Named, Pos] leaves a literal `{}` for the year.
+            match args
+                .iter()
+                .filter_map(|arg| match arg {
+                    Arg::Pos(value) => Some(*value),
+                    _ => None,
+                })
+                .nth(positional)
+            {
+                Some(value) => output.push_str(value),
+                None => output.push_str("{}"),
             }
             positional += 1;
         } else if let Some(value) = args.iter().find_map(|arg| match arg {
@@ -330,6 +339,20 @@ mod tests {
                 &[Arg::Pos("14:30"), Arg::Named("time_part", "（今天）")]
             ),
             "接下来：14:30（今天）"
+        );
+    }
+
+    #[test]
+    fn positional_arg_is_found_even_after_named_args() {
+        // Calendar title calls with [Named("month_name"), Pos(year)]; the positional slot must
+        // still bind to the Pos arg, not be shifted by the leading Named arg.
+        let catalog = Catalog::from_toml("\"{month_name} {}\" = \"{month_name} {}\"").unwrap();
+        assert_eq!(
+            catalog.tr_args(
+                "{month_name} {}",
+                &[Arg::Named("month_name", "December"), Arg::Pos("2026")]
+            ),
+            "December 2026"
         );
     }
 

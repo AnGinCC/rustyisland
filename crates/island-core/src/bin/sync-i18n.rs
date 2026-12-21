@@ -61,12 +61,16 @@ fn main() -> Result<(), SyncError> {
     keys.dedup();
 
     let baseline = read_catalog(&options.baseline)?;
+    // Read the user override once. Parsing failures must be reported rather than silently
+    // discarded: otherwise a malformed override looks identical to "no override supplied".
+    let user = match options.user.as_deref() {
+        Some(path) => Some(read_catalog(path)?),
+        None => None,
+    };
     let mut merged = Catalog::default();
     for key in &keys {
-        let value = options
-            .user
-            .as_deref()
-            .and_then(|p| read_catalog(p).ok())
+        let value = user
+            .as_ref()
             .and_then(|user| user.get(key).map(str::to_owned))
             .or_else(|| baseline.get(key).map(str::to_owned))
             .unwrap_or_else(|| "TODO".to_owned());
@@ -119,6 +123,9 @@ fn parse_args(args: Vec<String>) -> Options {
     let mut baseline = PathBuf::from("crates/island-core/i18n/zh-CN.toml");
     let mut user = None;
     let mut output = baseline.clone();
+    // Tracks whether --output was explicitly set, so a later --baseline does not silently
+    // re-point output via a fragile path comparison.
+    let mut output_explicit = false;
     let mut check = false;
     let mut index = 0;
 
@@ -133,7 +140,7 @@ fn parse_args(args: Vec<String>) -> Options {
             "--baseline" => {
                 if let Some(value) = args.get(index + 1) {
                     baseline = PathBuf::from(value);
-                    if output == Path::new("crates/island-core/i18n/zh-CN.toml") {
+                    if !output_explicit {
                         output = baseline.clone();
                     }
                     index += 1;
@@ -148,6 +155,7 @@ fn parse_args(args: Vec<String>) -> Options {
             "--output" => {
                 if let Some(value) = args.get(index + 1) {
                     output = PathBuf::from(value);
+                    output_explicit = true;
                     index += 1;
                 }
             }
@@ -216,6 +224,16 @@ fn extract_keys(source: &str) -> Vec<String> {
     keys
 }
 
+/// Decodes a single hexadecimal digit used by `\xNN` and `\u{...}` escapes.
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// Checks whether `pattern` starts at `index` with an identifier boundary before it.
 fn call_at(bytes: &[u8], index: usize, pattern: &str) -> bool {
     let pattern_bytes = pattern.as_bytes();
@@ -234,18 +252,66 @@ fn parse_string(bytes: &[u8], source: &str, start: usize) -> Option<(String, usi
             b'"' => return Some((out, cursor + 1)),
             b'\\' => {
                 let escaped = *bytes.get(cursor + 1)?;
-                let ch = match escaped {
-                    b'n' => '\n',
-                    b't' => '\t',
-                    b'r' => '\r',
-                    b'0' => '\0',
-                    b'"' => '"',
-                    b'\\' => '\\',
-                    b'\'' => '\'',
-                    _ => escaped as char,
-                };
-                out.push(ch);
-                cursor += 2;
+                match escaped {
+                    // Rust line continuation: a backslash followed by a newline and any leading
+                    // whitespace on the next line; none of it is part of the string value.
+                    b'\n' => {
+                        cursor += 2;
+                        while cursor < bytes.len()
+                            && (bytes[cursor] == b' ' || bytes[cursor] == b'\t')
+                        {
+                            cursor += 1;
+                        }
+                    }
+                    b'\r' if bytes.get(cursor + 2) == Some(&b'\n') => {
+                        cursor += 3;
+                        while cursor < bytes.len()
+                            && (bytes[cursor] == b' ' || bytes[cursor] == b'\t')
+                        {
+                            cursor += 1;
+                        }
+                    }
+                    b'x' => {
+                        let hi = hex_value(*bytes.get(cursor + 2)?)?;
+                        let lo = hex_value(*bytes.get(cursor + 3)?)?;
+                        out.push(char::from(hi * 16 + lo));
+                        cursor += 4;
+                    }
+                    b'u' => {
+                        if bytes.get(cursor + 2) != Some(&b'{') {
+                            return None;
+                        }
+                        let mut value = 0u32;
+                        let mut digits = 0;
+                        let mut pos = cursor + 3;
+                        while pos < bytes.len() && bytes[pos] != b'}' {
+                            value = value
+                                .checked_mul(16)?
+                                .checked_add(hex_value(bytes[pos])? as u32)?;
+                            digits += 1;
+                            pos += 1;
+                        }
+                        if digits == 0 || bytes.get(pos) != Some(&b'}') {
+                            return None;
+                        }
+                        out.push(char::from_u32(value)?);
+                        cursor = pos + 1;
+                    }
+                    _ => {
+                        let ch = match escaped {
+                            b'n' => '\n',
+                            b't' => '\t',
+                            b'r' => '\r',
+                            b'0' => '\0',
+                            b'"' => '"',
+                            b'\\' => '\\',
+                            b'\'' => '\'',
+                            _ => return None,
+                        };
+                        out.push(ch);
+                        cursor += 2;
+                    }
+                }
             }
             _ => {
                 let ch = source.get(cursor..)?.chars().next()?;
@@ -282,6 +348,49 @@ mod tests {
     #[test]
     fn handles_escaped_quotes() {
         assert_eq!(extract_keys(r#"tr("say \"hi\"")"#), vec!["say \"hi\""]);
+    }
+
+    #[test]
+    fn decodes_hex_and_unicode_escapes() {
+        let source = r#"tr("A\x42\u{43}")"#;
+        assert_eq!(extract_keys(source), vec!["ABC"]);
+    }
+
+    #[test]
+    fn decodes_line_continuation() {
+        let source = "tr(\"ab\\\n    cd\")";
+        assert_eq!(extract_keys(source), vec!["abcd"]);
+    }
+
+    #[test]
+    fn rejects_invalid_unicode_escape() {
+        assert_eq!(parse_string(b"\"\\u{110000}\"", "\\u{110000}", 0), None);
+    }
+
+    #[test]
+    fn parse_args_explicit_output_survives_later_baseline() {
+        let opts = parse_args(
+            vec![
+                "--output".into(),
+                "custom.toml".into(),
+                "--baseline".into(),
+                "other.toml".into(),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        assert_eq!(opts.output, PathBuf::from("custom.toml"));
+        assert_eq!(opts.baseline, PathBuf::from("other.toml"));
+    }
+
+    #[test]
+    fn parse_args_baseline_follows_output_when_unset() {
+        let opts = parse_args(
+            vec!["--baseline".into(), "other.toml".into()]
+                .into_iter()
+                .collect(),
+        );
+        assert_eq!(opts.output, opts.baseline);
     }
 
     #[test]

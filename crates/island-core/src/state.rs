@@ -308,10 +308,11 @@ impl Island {
         if !self.visible() {
             return;
         }
-        if let Some(t) = self.hover_since {
-            if self.mode != Mode::Open && now >= t + self.hover_delay_for() {
-                self.open();
-            }
+        if let Some(t) = self.hover_since
+            && self.mode != Mode::Open
+            && now >= t + self.hover_delay_for()
+        {
+            self.open();
         }
         if let Some(t) = self.leave_since
             && self.mode == Mode::Open

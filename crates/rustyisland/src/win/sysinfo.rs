@@ -79,12 +79,13 @@ fn capital(word: &str) -> String {
 
 /// Resolves the Windows UI language into an interface language.
 ///
-/// Simplified Chinese (0x0804), Traditional Chinese (0x0404) and Hong Kong Chinese (0x0c04) all
-/// map to the Simplified Chinese catalog; every other language uses the English source text.
+/// Simplified Chinese (0x0804, 0x1004), Traditional Chinese (0x0404) and Hong Kong Chinese
+/// (0x0c04) all map to the Simplified Chinese catalog; every other language uses the English
+/// source text.
 pub fn system_language() -> island_core::i18n::Language {
     // SAFETY: GetUserDefaultUILanguage has no parameters and cannot fail or invalidate memory.
     let lang_id = unsafe { GetUserDefaultUILanguage() };
-    if lang_id == 0x0804 || lang_id == 0x0404 || lang_id == 0x0c04 {
+    if lang_id == 0x0804 || lang_id == 0x1004 || lang_id == 0x0404 || lang_id == 0x0c04 {
         island_core::i18n::Language::ChineseSimplified
     } else {
         island_core::i18n::Language::English
