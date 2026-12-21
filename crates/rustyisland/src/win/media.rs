@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session, GlobalSystemMediaTransportControlsSessionManager as Manager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
@@ -49,6 +50,8 @@ pub enum Cmd {
     Mute(bool),
     /// Focus / open the player app.
     Activate(String),
+    /// Re-read sessions right away (fired by GSMTC change events or override expiry).
+    Refresh,
 }
 
 /// 100 ns units since 1601-01-01, the scale Windows' media timeline uses.
@@ -69,11 +72,50 @@ struct Cache {
     seen: HashMap<String, (bool, f64)>,
     covers: HashMap<String, Cover>,
     icons: HashMap<String, Option<Arc<Raw>>>,
+    watched: Vec<(Session, i64, i64, i64)>,
 }
 
-fn read(mgr: &Manager, clock: &Instant, cache: &mut Cache) -> Vec<Row> {
+fn sync_watches(sessions: &[Session], watched: &mut Vec<(Session, i64, i64, i64)>, wake: &mpsc::Sender<Cmd>) {
+    watched.retain(|(ws, t1, t2, t3)| {
+        let keep = sessions.iter().any(|s| s == ws);
+        if !keep {
+            let _ = ws.RemovePlaybackInfoChanged(*t1);
+            let _ = ws.RemoveMediaPropertiesChanged(*t2);
+            let _ = ws.RemoveTimelinePropertiesChanged(*t3);
+        }
+        keep
+    });
+    for s in sessions {
+        if watched.iter().any(|(ws, _, _, _)| ws == s) {
+            continue;
+        }
+        let (w1, w2, w3) = (wake.clone(), wake.clone(), wake.clone());
+        let t1 = s
+            .PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
+                let _ = w1.send(Cmd::Refresh);
+                Ok(())
+            }))
+            .unwrap_or(0);
+        let t2 = s
+            .MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                let _ = w2.send(Cmd::Refresh);
+                Ok(())
+            }))
+            .unwrap_or(0);
+        let t3 = s
+            .TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                let _ = w3.send(Cmd::Refresh);
+                Ok(())
+            }))
+            .unwrap_or(0);
+        watched.push((s.clone(), t1, t2, t3));
+    }
+}
+
+fn read(mgr: &Manager, clock: &Instant, cache: &mut Cache, wake: &mpsc::Sender<Cmd>) -> Vec<Row> {
     let mut rows = Vec::new();
-    let Ok(sessions) = mgr.GetSessions() else { return rows };
+    let sessions: Vec<Session> = mgr.GetSessions().map(|l| l.into_iter().collect()).unwrap_or_default();
+    sync_watches(&sessions, &mut cache.watched, wake);
     for s in sessions {
         let Ok(app) = s.SourceAppUserModelId() else { continue };
         let app = app.to_string();
@@ -87,16 +129,13 @@ fn read(mgr: &Manager, clock: &Instant, cache: &mut Cache) -> Vec<Row> {
             }
         }
         let key = format!("{app}\u{1}{title}\u{1}{artist}");
-        if !cache.covers.contains_key(&key) {
+        if !cache.covers.get(&key).is_some_and(|c| c.0.is_some()) {
             if cache.covers.len() > 8 {
                 cache.covers.clear();
             }
             let bytes = props.as_ref().and_then(|p| p.Thumbnail().ok()).and_then(|t| image::read_stream(&t));
-            let cover = bytes.as_deref().and_then(|b| image::decode(b, 256));
-            let blur = bytes.as_deref().and_then(image::tiny);
-            let accent = bytes.as_deref().and_then(image::accent);
-            let edge_colors = blur.as_deref().and_then(image::edge_colors);
-            cache.covers.insert(key.clone(), (cover, blur, accent, edge_colors));
+            let cover_set = bytes.as_deref().map(image::decode_cover).unwrap_or((None, None, None, None));
+            cache.covers.insert(key.clone(), cover_set);
         }
         let (cover, blur, accent, edge_colors) = cache.covers.get(&key).cloned().unwrap_or((None, None, None, None));
         let icon = cache.icons.entry(app.clone()).or_insert_with(|| super::appicon::for_app(&app)).clone();
@@ -157,67 +196,114 @@ fn rows_changed(prev: &[Row], next: &[Row], elapsed: f64) -> bool {
 
 pub fn spawn(tx: Tx) -> mpsc::Sender<Cmd> {
     let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
+    let wake_tx = cmd_tx.clone();
     std::thread::spawn(move || {
         super::init_com();
         let Some(mgr) = Manager::RequestAsync().ok().and_then(|op| op.join().ok()) else { return };
+        let (w_sessions, w_current) = (wake_tx.clone(), wake_tx.clone());
+        let t_sessions = mgr
+            .SessionsChanged(&TypedEventHandler::new(move |_, _| {
+                let _ = w_sessions.send(Cmd::Refresh);
+                Ok(())
+            }))
+            .ok();
+        let t_current = mgr
+            .CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
+                let _ = w_current.send(Cmd::Refresh);
+                Ok(())
+            }))
+            .ok();
         let clock = Instant::now();
         let mut cache = Cache::default();
         let mut last_rows: Vec<Row> = Vec::new();
         let mut last_sent = Instant::now();
         let mut first = true;
+        let mut fast_polls: u8 = 0;
         loop {
-            // a command is carried out at once; with none, the sessions are checked once a second
-            let cmd = cmd_rx.recv_timeout(Duration::from_millis(1000));
+            // Wake instantly on GSMTC push events or commands; poll every 180 ms right after a transport click as a safety net.
+            let timeout = if fast_polls > 0 { Duration::from_millis(180) } else { Duration::from_millis(1000) };
+            let cmd = cmd_rx.recv_timeout(timeout);
             let mut force = first;
-            match cmd {
-                Ok(Cmd::Toggle(app)) => {
+            let mut should_read = first;
+            let mut handle = |c: Cmd| match c {
+                Cmd::Toggle(app) => {
                     if let Some(s) = find(&mgr, &app) {
-                        let _ = s.TryTogglePlayPauseAsync().and_then(|o| o.join());
+                        let _ = s.TryTogglePlayPauseAsync();
                     }
-                    force = true;
+                    fast_polls = 2;
                 }
-                Ok(Cmd::Next(app)) => {
+                Cmd::Next(app) => {
                     if let Some(s) = find(&mgr, &app) {
-                        let _ = s.TrySkipNextAsync().and_then(|o| o.join());
+                        let _ = s.TrySkipNextAsync();
                     }
-                    force = true;
+                    fast_polls = 2;
                 }
-                Ok(Cmd::Previous(app)) => {
+                Cmd::Previous(app) => {
                     if let Some(s) = find(&mgr, &app) {
-                        let _ = s.TrySkipPreviousAsync().and_then(|o| o.join());
+                        let _ = s.TrySkipPreviousAsync();
                     }
-                    force = true;
+                    fast_polls = 2;
                 }
-                Ok(Cmd::Seek(app, secs)) => {
+                Cmd::Seek(app, secs) => {
                     if let Some(s) = find(&mgr, &app) {
                         let _ = s.TryChangePlaybackPositionAsync((secs * 10_000_000.0) as i64).and_then(|o| o.join());
                     }
                     force = true;
+                    should_read = true;
                 }
-                Ok(Cmd::Volume(v)) => {
+                Cmd::Volume(v) => {
                     super::volume::set(v);
                 }
-                Ok(Cmd::Mute(muted)) => {
+                Cmd::Mute(muted) => {
                     super::volume::set_mute(muted);
                 }
-                Ok(Cmd::Pause(apps)) => {
+                Cmd::Pause(apps) => {
                     for app in apps {
                         if let Some(s) = find(&mgr, &app) {
-                            let _ = s.TryPauseAsync().and_then(|o| o.join());
+                            let _ = s.TryPauseAsync();
                         }
                     }
-                    force = true;
+                    fast_polls = 2;
                 }
-                Ok(Cmd::Activate(app)) => {
+                Cmd::Activate(app) => {
                     let _ = super::appicon::activate_app(&app);
-                    continue;
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Cmd::Refresh => {
+                    should_read = true;
+                }
+            };
+            match cmd {
+                Ok(c) => {
+                    handle(c);
+                    while let Ok(more) = cmd_rx.try_recv() {
+                        handle(more);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    fast_polls = fast_polls.saturating_sub(1);
+                    should_read = true;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    for (ws, t1, t2, t3) in cache.watched.drain(..) {
+                        let _ = ws.RemovePlaybackInfoChanged(t1);
+                        let _ = ws.RemoveMediaPropertiesChanged(t2);
+                        let _ = ws.RemoveTimelinePropertiesChanged(t3);
+                    }
+                    if let Some(t) = t_sessions {
+                        let _ = mgr.RemoveSessionsChanged(t);
+                    }
+                    if let Some(t) = t_current {
+                        let _ = mgr.RemoveCurrentSessionChanged(t);
+                    }
+                    return;
+                }
             }
             first = false;
+            if !should_read {
+                continue;
+            }
             if super::MUSIC_ON.load(std::sync::atomic::Ordering::Relaxed) {
-                let rows = read(&mgr, &clock, &mut cache);
+                let rows = read(&mgr, &clock, &mut cache, &wake_tx);
                 let elapsed = last_sent.elapsed().as_secs_f64();
                 if force || rows_changed(&last_rows, &rows, elapsed) {
                     last_rows = rows.clone();

@@ -64,8 +64,12 @@ MIT licensed.
 
 ## Status
 
-0.4.0 is experimental: it builds in CI and its logic is unit-tested (113 tests), but it has not been tested on a live Windows desktop
+0.4.1 is experimental: it builds in CI and its logic is unit-tested (113 tests), but it has not been tested on a live Windows desktop
 in this release.
+
+New in 0.4.1:
+- **Instant music animations**: clicking Play/Pause or Next/Previous now animates immediately on click (optimistic cover scale/brightness, play/pause icon, card flip, and title/artist fade-out) instead of waiting on a 1 s poll.
+- **Event-driven media updates**: subscribed to Windows GSMTC push events (`PlaybackInfoChanged`, `MediaPropertiesChanged`, `TimelinePropertiesChanged`, `SessionsChanged`, `CurrentSessionChanged`), stopped blocking on transport async ops, and decoded album cover art in a single pass.
 
 New in 0.4.0:
 - Added **Calendar** (reads `%APPDATA%\rustyfiles\calendar*.ics` with week strip and upcoming reminder peek) and **Timer** (presets, adjustments, chime, mini-notch countdown) tabs; removed tab-disabling Settings toggles so all five tabs stay available.
