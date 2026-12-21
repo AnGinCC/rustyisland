@@ -10,6 +10,8 @@ mod win;
 #[cfg(windows)]
 fn main() {
     app::run();
+    // The OSD watchdog minimized the shell's volume/brightness host; hand it back on the way out.
+    win::osd::shutdown();
 }
 
 #[cfg(not(windows))]

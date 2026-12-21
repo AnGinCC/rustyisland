@@ -9,6 +9,7 @@ pub mod image;
 pub mod instance;
 pub mod log;
 pub mod media;
+pub mod osd;
 pub mod owner;
 pub mod startup;
 pub mod sysinfo;

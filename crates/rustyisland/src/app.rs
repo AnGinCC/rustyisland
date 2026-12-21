@@ -603,6 +603,7 @@ impl IslandView {
         win::brightness::spawn(tx.clone());
         win::sysinfo::spawn(tx.clone());
         win::calendar::spawn(tx.clone());
+        win::osd::spawn();
         let media_cmd = win::media::spawn(tx);
         win::CLIPBOARD_ON.store(true, Ordering::Relaxed);
         win::TOASTS_ON.store(true, Ordering::Relaxed);

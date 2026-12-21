@@ -113,6 +113,9 @@ no dark line shows under the rim.
 - **Always show** keeps the closed island on screen over full-screen programs and maximized windows (it overrides Always hide).
 - **Calendar** has a Month view. **Right click** anywhere on the island: Settings, Pin, Exit. The pin dot has a hint.
 - **Portable rustyfiles**: the island keeps its settings, clipboard history and log in its own folder inside the portable copy.
+
+0.5.1: the shell's own volume/brightness on-screen indicator is kept hidden while the island runs, so only the island's
+mini OSD appears (the host window is restored when the island exits).
 - **Start with Windows** is written again at every start, so it follows the new version folder after an update.
 - **MusicBee** does not publish itself to Windows' media controls. Install the "Windows 10 media integration" / SMTC plugin for MusicBee (or any
   player that shows in the Windows volume flyout) and it appears in the island.
