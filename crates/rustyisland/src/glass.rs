@@ -26,14 +26,16 @@ pub struct ShapeGlass {
 }
 
 /// The options for a shape: `rect` is x, y, w, h in DEVICE px from the client area's corner, `radius` in device px.
+/// `ear` is `[size, top]` in device px for a notch's concave shoulder curves ([`GlassOptions::notch_ear`]).
 /// No engine shadow is drawn so the exact rounded window region never clips a dead shadow margin or steals clicks.
-pub fn options(dark: bool, rect: [f32; 4], radius: f32) -> GlassOptions {
+pub fn options(dark: bool, rect: [f32; 4], radius: f32, ear: Option<[f32; 2]>) -> GlassOptions {
     GlassOptions {
         dark,
         radius_px: Some(radius.max(0.0)),
         cut_corners: true,
         shape: Some(rect),
         shadow: None,
+        notch_ear: ear,
     }
 }
 
@@ -117,7 +119,7 @@ impl ShapeGlass {
 
     /// Sends an empty shape so the engine stops capturing while the island is hidden.
     pub fn set_hidden(&mut self, dark: bool) {
-        self.update(options(dark, [0.0; 4], 0.0));
+        self.update(options(dark, [0.0; 4], 0.0, None));
     }
 
     /// The shape moved (or the tint changed). Calling it with what is set already costs nothing.

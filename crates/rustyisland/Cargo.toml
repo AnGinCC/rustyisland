@@ -11,7 +11,7 @@ island-core = { path = "../island-core" }
 [target.'cfg(windows)'.dependencies]
 gpui-kit = "1.0.0"
 # HyperGlass: rustyfiles' live glass engine (no GPUI in it), the same revision HyperTask uses
-rf-glass = { git = "https://github.com/gelenmedya/rustyfiles", rev = "c9cc4c8a2d257e91e01d15694f2770c3b33ed28c" }
+rf-glass = { git = "https://github.com/CHEYCKIT/rustyfiles", rev = "bf7a74aaf516112e009d6cff6444410cb5983d0f" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif"] }
 raw-window-handle = "0.6"
 windows-core = "0.62"

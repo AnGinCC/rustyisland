@@ -20,7 +20,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use island_core::calendar::{self, CalDate, CalOccurrence};
-use island_core::clipboard::{History, preview};
+use island_core::clipboard::{Entry as ClipEntry, History, preview};
 use island_core::clock;
 use island_core::cover::{Cover, Rect};
 use island_core::geometry::{self, Layout, RectF};
@@ -93,7 +93,6 @@ struct Pal {
     prog: u32,
     search: u32,
     sep: u32,
-    border: u32,
     chip_on_bg: u32,
     chip_on_text: u32,
     chip_off_bg: u32,
@@ -113,7 +112,6 @@ fn palette(dark: bool) -> Pal {
             prog: 0xffffffe6,
             search: 0xffffff1a,
             sep: 0xffffff30,
-            border: 0xffffff1c,
             chip_on_bg: 0xffffffe6,
             chip_on_text: 0x111114,
             chip_off_bg: 0xffffff16,
@@ -131,7 +129,6 @@ fn palette(dark: bool) -> Pal {
             prog: 0x000000cc,
             search: 0x00000012,
             sep: 0x00000026,
-            border: 0x0000001f,
             chip_on_bg: 0x1c1c22e6,
             chip_on_text: 0xf2f2f5,
             chip_off_bg: 0x0000000f,
@@ -1613,10 +1610,12 @@ impl IslandView {
         } else if let Some(h) = self.hwnd {
             self.glass.clear_failure();
             let (rect, radius) = self.glass_rect();
+            let (ct, _) = geometry::radii(&self.layout, 0.0, self.layout.closed);
+            let ear = self.glass_ear(self.layout.closed, ct);
             if self.glass.start(
                 h.0 as isize,
                 backdrop,
-                glass::options(self.dark, rect, radius),
+                glass::options(self.dark, rect, radius, ear),
             ) {
                 self.watch_glass(window, cx);
             }
@@ -1644,6 +1643,20 @@ impl IslandView {
     fn glass_rect(&self) -> ([f32; 4], f32) {
         let l = self.layout;
         self.inset_glass_shape(l.closed, geometry::radii(&l, 0.0, l.closed))
+    }
+
+    /// The notch-ear option for `rf-glass`, the same curve the window region cuts: `[size, top]` in device px,
+    /// `top` the y of the shape's visible top edge from the client area's top. `None` when the shape has no ears
+    /// (pill style, a round top, or too small to see) — exactly when `set_region` draws none.
+    fn glass_ear(&self, r: RectF, top_radius: f32) -> Option<[f32; 2]> {
+        let scale = self.scale;
+        let ear = geometry::notch_ear(self.settings.style, self.layout.scale, r);
+        let rt = if top_radius > 0.5 { (top_radius * scale).round() as i32 } else { 0 };
+        if ear <= 0.5 || rt != 0 {
+            return None;
+        }
+        let size = (ear * scale).round();
+        (size > 0.0).then(|| [size, r.y * scale])
     }
 
     fn watch_glass(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1916,12 +1929,12 @@ impl IslandView {
         div()
             .id(id)
             .w(px(26.0 * k))
-            .h(px(24.0 * k))
+            .h(px(20.0 * k))
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(2.0 * k))
+            .gap(px(1.5 * k))
             .cursor_pointer()
             .child(Self::icon(path, 14.0 * k, if on { fg_on } else { fg_off }))
             .child(
@@ -2837,6 +2850,132 @@ impl IslandView {
             .on_click(cx.listener(move |this, _, window, cx| f(this, window, cx)))
     }
 
+    /// One rectangular clipboard card for the Cards layout (three per row, like NotchPixel): the
+    /// picture fills the card, text is clamped to a few lines, and a footer holds the age plus the
+    /// pin/delete buttons.
+    fn clip_card(
+        &self,
+        e: &ClipEntry,
+        w: f32,
+        h: f32,
+        now: u64,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let k = self.layout.scale;
+        let p = self.pal;
+        let id = e.id;
+        let text = e.text.clone();
+        let pinned = e.pinned;
+        let img_meta = e.image;
+        let thumb = img_meta
+            .and_then(|m| self.clip_images.get(&m.hash))
+            .and_then(|(_, raw)| self.pic(&Some(raw.clone())));
+        let copy_png = img_meta
+            .and_then(|m| self.clip_images.get(&m.hash))
+            .map(|(png, _)| png.clone());
+        let dims = img_meta.map(|m| self.trf("Image {}×{}", &[Arg::Pos(&m.width.to_string()), Arg::Pos(&m.height.to_string())]));
+        let body_el = if img_meta.is_some() {
+            div()
+                .flex_1()
+                .min_h(px(0.0))
+                .child(match thumb {
+                    Some(t) => img(t).size_full().rounded(px(5.0 * k)).object_fit(ObjectFit::Cover).into_any_element(),
+                    None => div()
+                        .size_full()
+                        .rounded(px(5.0 * k))
+                        .bg(rgba(p.search))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(Self::icon("icons/image.svg", 14.0 * k, p.dim))
+                        .into_any_element(),
+                })
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_h(px(0.0))
+                .child(
+                    div()
+                        .line_clamp(5)
+                        .text_size(px(10.5 * k))
+                        .text_color(rgb(p.text))
+                        .child(preview(&text, 140)),
+                )
+                .into_any_element()
+        };
+        div()
+            .id(("clip", id as usize))
+            .w(px(w))
+            .h(px(h))
+            .p(px(5.0 * k))
+            .flex()
+            .flex_col()
+            .gap(px(3.0 * k))
+            .rounded_lg()
+            .bg(rgba(p.card))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgba(p.hover)))
+            .child(body_el)
+            .child(
+                div()
+                    .flex_none()
+                    .h(px(12.0 * k))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(2.0 * k))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(8.5 * k))
+                            .text_color(rgb(p.dim))
+                            .child(match dims {
+                                Some(d) => format!("{d} · {}", ago(now, e.at)),
+                                None => ago(now, e.at),
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id(("pin", id as usize))
+                            .p(px(1.0 * k))
+                            .child(Self::icon(
+                                if pinned { "icons/pin.svg" } else { "icons/pin-off.svg" },
+                                10.0 * k,
+                                if pinned { ACCENT } else { p.dim },
+                            ))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.history.toggle_pin(id);
+                                this.save_history();
+                                cx.stop_propagation();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id(("del-clip", id as usize))
+                            .p(px(1.0 * k))
+                            .child(Self::icon("icons/x.svg", 9.0 * k, p.dim))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.history.remove(id);
+                                this.prune_clip_images();
+                                this.save_history();
+                                cx.stop_propagation();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .on_click(cx.listener(move |_, _, _, _| {
+                if let Some(png) = &copy_png {
+                    win::clipboard::set_image(png);
+                } else if img_meta.is_none() {
+                    win::clipboard::set_text(&text);
+                }
+            }))
+    }
+
     fn clipboard_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let k = self.layout.scale;
         let p = self.pal;
@@ -2871,6 +3010,21 @@ impl IslandView {
                             t.clip_view = ClipView::Snippets;
                             cx.notify();
                         },
+                    ))
+                    .child(div().w(px(6.0 * k)))
+                    .child(self.chip_c(
+                        "cl-list",
+                        self.tr("List"),
+                        self.settings.clip_layout == ClipLayout::List,
+                        cx,
+                        |t, w, cx| t.edit(w, cx, |s| s.clip_layout = ClipLayout::List),
+                    ))
+                    .child(self.chip_c(
+                        "cl-card",
+                        self.tr("Cards"),
+                        self.settings.clip_layout == ClipLayout::Card,
+                        cx,
+                        |t, w, cx| t.edit(w, cx, |s| s.clip_layout = ClipLayout::Card),
                     )),
             )
             .child(if self.searching {
@@ -2921,8 +3075,22 @@ impl IslandView {
             });
 
         let card = self.settings.clip_layout == ClipLayout::Card;
-        let mut list = div().flex().flex_col().gap(px(if card { 5.0 } else { 3.0 } * k));
-        for e in entries.iter().take(200) {
+        let mut list = div().flex().flex_col().gap(px(if card { 6.0 } else { 3.0 } * k));
+        if card {
+            // Three rectangular cards per row (the panel is 390 design px wide minus its padding).
+            let card_w = ((self.layout.open.w - 40.0 * k) / 3.0).max(60.0);
+            let card_h = 92.0 * k;
+            let cards: Vec<&ClipEntry> = entries.iter().take(200).collect();
+            for chunk in cards.chunks(3) {
+                let mut row = div().flex().flex_row().gap(px(6.0 * k));
+                for e in chunk {
+                    row = row.child(self.clip_card(e, card_w, card_h, now, cx));
+                }
+                list = list.child(row);
+            }
+        }
+        if !card {
+            for e in entries.iter().take(200) {
             let (id, text, pinned, img_meta) = (e.id, e.text.clone(), e.pinned, e.image);
             let row_h = match (img_meta.is_some(), card) {
                 (true, true) => 62.0 * k,
@@ -3060,6 +3228,7 @@ impl IslandView {
                     })),
             );
         }
+        }
         if entries.is_empty() {
             let (title, hint) = match (self.clip_view, self.search.is_empty()) {
                 (_, false) => (
@@ -3181,26 +3350,30 @@ impl IslandView {
                 |s| s.open_on_hover = !s.open_on_hover,
             ))
             .child(self.toggle(
-                "t-alwayshide",
-                self.tr("Always hide"),
-                s.always_hide,
-                cx,
-                |s| {
-                    s.always_hide = !s.always_hide;
+                "t-visibility",
+                format!(
+                    "{}: {}",
+                    self.tr("Visibility"),
                     if s.always_hide {
-                        s.always_show = false;
+                        self.tr("Always hide")
+                    } else if s.always_show {
+                        self.tr("Always show")
+                    } else {
+                        self.tr("Normal")
                     }
-                },
-            ))
-            .child(self.toggle(
-                "t-alwaysshow",
-                self.tr("Always show"),
-                s.always_show,
+                ),
+                s.always_hide || s.always_show,
                 cx,
                 |s| {
-                    s.always_show = !s.always_show;
-                    if s.always_show {
+                    if s.always_hide {
                         s.always_hide = false;
+                        s.always_show = true;
+                    } else if s.always_show {
+                        s.always_hide = false;
+                        s.always_show = false;
+                    } else {
+                        s.always_hide = true;
+                        s.always_show = false;
                     }
                 },
             ))
@@ -3303,12 +3476,6 @@ impl IslandView {
                 },
             ));
         }
-        let mut clip_row = div().flex().flex_row().items_center().gap(px(4.0 * k)).child(
-            div().text_size(px(10.5 * k)).text_color(rgb(p.dim)).mr(px(2.0 * k)).child(self.tr("Clipboard")),
-        );
-        for (id, label, l) in [("cl-list", self.tr("List"), ClipLayout::List), ("cl-card", self.tr("Cards"), ClipLayout::Card)] {
-            clip_row = clip_row.child(self.chip_c(id, label, s.clip_layout == l, cx, move |t, w, cx| t.edit(w, cx, |s| s.clip_layout = l)));
-        }
         let mut backdrops = div().flex().flex_row().gap(px(3.0 * k));
         for (id, label, b) in [
             ("bd-glass", self.tr("HyperGlass"), Backdrop::HyperGlass),
@@ -3353,7 +3520,6 @@ impl IslandView {
                     .child(right),
             )
             .child(idle_row)
-            .child(clip_row)
             .child(backdrops)
             .child(
                 div()
@@ -4778,9 +4944,9 @@ impl Render for IslandView {
         let k = l.scale;
         let r = geometry::shape(&l, p, peek_v);
         let (top, bottom) = geometry::radii(&l, p, r);
-        // The ears are drawn by us, outside the glass: over a translucent backdrop they would show the raw desktop (a different
-        // shade, no blur, an outline). Only Solid, which is opaque, keeps them; glass looks get a plain straight-sided notch.
-        let ear = if self.settings.backdrop == Backdrop::Solid { geometry::notch_ear(self.settings.style, k, r) } else { 0.0 };
+        // The ears are drawn by us, outside the glass: over a translucent backdrop they get the same flat tint fill
+        // instead of the glass's refraction, but the curve is part of the notch look on every backdrop.
+        let ear = geometry::notch_ear(self.settings.style, k, r);
         let rt = if top > 0.5 { (top * scale).round() as i32 } else { 0 };
         let rb = if bottom > 0.5 { (bottom * scale).round() as i32 } else { 0 };
         let ear_px = if ear > 0.5 && rt == 0 { (ear * scale).round() as i32 } else { 0 };
@@ -4814,7 +4980,8 @@ impl Render for IslandView {
             }
             if self.settings.backdrop != Backdrop::Solid && self.glass.is_on() {
                 let (rect, radius) = self.inset_glass_shape(r, (top, bottom));
-                self.glass.update(glass::options(self.dark, rect, radius));
+                let ear = self.glass_ear(r, top);
+                self.glass.update(glass::options(self.dark, rect, radius, ear));
             }
         }
 
@@ -4933,6 +5100,14 @@ impl Render for IslandView {
         }
 
         if ear > 0.5 && rt == 0 {
+            // On the player the ears carry the same blurred cover as the island body, so the shoulder
+            // curves read as a continuation of the backdrop. rf-glass can only draw one rounded
+            // rectangle, so it cannot reach these concave corners itself; GPUI paints them instead.
+            let ear_img = if self.island.tab() == Tab::Music && blur_alpha > 0.005 {
+                self.current_row().and_then(|row| self.pic(&row.blur))
+            } else {
+                None
+            };
             let (ear_l_bg, ear_r_bg) = if self.island.tab() == Tab::Music && blur_alpha > 0.005 {
                 if let Some((lc, rc)) = self.current_row().and_then(|row| row.edge_colors) {
                     (
@@ -4945,12 +5120,36 @@ impl Render for IslandView {
             } else {
                 (base_bg, base_bg)
             };
+            // The same vertical shade the body puts over the cover wash.
+            let ear_shade = linear_gradient(
+                180.0,
+                linear_color_stop(rgba(0x00000038), 0.0),
+                linear_color_stop(rgba(0x000000cc), 1.0),
+            );
+            let ear_img_l = ear_img.clone();
+            let ear_img_r = ear_img.clone();
             let ear_l = canvas(
                 |_, _, _| {},
                 move |b, _, window, _| {
                     let ox = f32::from(b.origin.x);
                     let oy = f32::from(b.origin.y);
                     let e = f32::from(b.size.width);
+                    if let Some(img) = &ear_img_l {
+                        let _ = window.paint_image(b, b, Corners::default(), img.clone(), 0, false);
+                        // The quarter disk outside the silhouette keeps a subdued spill of the cover.
+                        let mut bb = PathBuilder::fill();
+                        bb.move_to(point(px(ox), px(oy)));
+                        bb.cubic_bezier_to(
+                            point(px(ox + e * KAPPA), px(oy)),
+                            point(px(ox + e), px(oy + e * (1.0 - KAPPA))),
+                            point(px(ox + e), px(oy + e)),
+                        );
+                        bb.line_to(point(px(ox), px(oy + e)));
+                        bb.close();
+                        if let Ok(bite) = bb.build() {
+                            window.paint_path(bite, ear_shade);
+                        }
+                    }
                     let mut pb = PathBuilder::fill();
                     pb.move_to(point(px(ox), px(oy)));
                     pb.line_to(point(px(ox + e + 0.5), px(oy)));
@@ -4963,7 +5162,11 @@ impl Render for IslandView {
                     );
                     pb.close();
                     if let Ok(path) = pb.build() {
-                        window.paint_path(path, ear_l_bg);
+                        if ear_img_l.is_some() {
+                            window.paint_path(path, ear_shade);
+                        } else {
+                            window.paint_path(path, ear_l_bg);
+                        }
                     }
                 },
             )
@@ -4979,6 +5182,21 @@ impl Render for IslandView {
                     let ox = f32::from(b.origin.x);
                     let oy = f32::from(b.origin.y);
                     let e = f32::from(b.size.width);
+                    if let Some(img) = &ear_img_r {
+                        let _ = window.paint_image(b, b, Corners::default(), img.clone(), 0, false);
+                        let mut bb = PathBuilder::fill();
+                        bb.move_to(point(px(ox + e), px(oy)));
+                        bb.cubic_bezier_to(
+                            point(px(ox + e * (1.0 - KAPPA)), px(oy)),
+                            point(px(ox), px(oy + e * (1.0 - KAPPA))),
+                            point(px(ox), px(oy + e)),
+                        );
+                        bb.line_to(point(px(ox + e), px(oy + e)));
+                        bb.close();
+                        if let Ok(bite) = bb.build() {
+                            window.paint_path(bite, ear_shade);
+                        }
+                    }
                     let mut pb = PathBuilder::fill();
                     pb.move_to(point(px(ox - 0.5), px(oy)));
                     pb.line_to(point(px(ox + e), px(oy)));
@@ -4990,7 +5208,11 @@ impl Render for IslandView {
                     pb.line_to(point(px(ox - 0.5), px(oy + e)));
                     pb.close();
                     if let Ok(path) = pb.build() {
-                        window.paint_path(path, ear_r_bg);
+                        if ear_img_r.is_some() {
+                            window.paint_path(path, ear_shade);
+                        } else {
+                            window.paint_path(path, ear_r_bg);
+                        }
                     }
                 },
             )
@@ -5000,71 +5222,8 @@ impl Render for IslandView {
             .w(px(ear))
             .h(px(ear));
 
-            let border_col = rgba(self.pal.border);
-            let w_body = r.w;
-            let h_body = r.h;
-            let b_rad = bottom
-                .min(w_body * 0.5)
-                .min((h_body - ear - 1.0).max(0.0))
-                .max(0.0);
-            let notch_border = canvas(
-                |_, _, _| {},
-                move |b, _, window, _| {
-                    let ox = f32::from(b.origin.x);
-                    let oy = f32::from(b.origin.y);
-                    let x0 = ox + ear + 0.5;
-                    let x1 = ox + ear + w_body - 0.5;
-                    let y1 = oy + h_body - 0.5;
-                    let mut pb = PathBuilder::stroke(px(1.0));
-                    // No outline along the ears or the screen's top edge: the notch starts below them.
-                    pb.move_to(point(px(x0), px(oy + ear)));
-                    pb.line_to(point(px(x0), px(y1 - b_rad)));
-                    pb.cubic_bezier_to(
-                        point(px(x0 + b_rad), px(y1)),
-                        point(px(x0), px(y1 - b_rad * (1.0 - KAPPA))),
-                        point(px(x0 + b_rad * (1.0 - KAPPA)), px(y1)),
-                    );
-                    pb.line_to(point(px(x1 - b_rad), px(y1)));
-                    pb.cubic_bezier_to(
-                        point(px(x1), px(y1 - b_rad)),
-                        point(px(x1 - b_rad * (1.0 - KAPPA)), px(y1)),
-                        point(px(x1), px(y1 - b_rad * (1.0 - KAPPA))),
-                    );
-                    pb.line_to(point(px(x1), px(oy + ear)));
-                    if let Ok(path) = pb.build() {
-                        window.paint_path(path, border_col);
-                    }
-                },
-            )
-            .absolute()
-            .left(px(r.x - ear))
-            .top(px(r.y))
-            .w(px(r.w + ear * 2.0))
-            .h(px(r.h));
-
-            root = root
-                .child(ear_l)
-                .child(ear_r)
-                .child(shape)
-                .child(notch_border);
+            root = root.child(ear_l).child(ear_r).child(shape);
         } else {
-            shape = shape.child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full()
-                    .rounded_tl(px(top))
-                    .rounded_tr(px(top))
-                    .rounded_bl(px(bottom))
-                    .rounded_br(px(bottom))
-                    // A notch is part of the screen's top edge: no outline along it.
-                    .when(top > 0.5, |d| d.border_t_1())
-                    .border_l_1()
-                    .border_r_1()
-                    .border_b_1()
-                    .border_color(rgba(self.pal.border)),
-            );
             root = root.child(shape);
         }
         root
