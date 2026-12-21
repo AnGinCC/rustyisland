@@ -130,8 +130,8 @@ pub fn open_height(tab: crate::state::Tab, items: usize) -> f32 {
         Tab::Music => 168.0,
         Tab::Calendar => 238.0,
         Tab::Timer => 176.0,
-        Tab::Notifications => (bar + 12.0 + 68.0 * items.clamp(1, 3) as f32).clamp(136.0, OPEN_SIZE.1),
-        Tab::Clipboard => (bar + 12.0 + 36.0 + 44.0 * items.clamp(1, 4) as f32).clamp(168.0, OPEN_SIZE.1),
+        Tab::Notifications => (bar + 12.0 + 64.0 * items.clamp(1, 5) as f32).clamp(136.0, OPEN_SIZE.1),
+        Tab::Clipboard => (bar + 12.0 + 36.0 + 38.0 * items.clamp(1, 8) as f32).clamp(168.0, OPEN_SIZE.1),
         Tab::Settings => OPEN_SIZE.1,
     }
 }

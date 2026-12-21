@@ -163,7 +163,14 @@ fn load_settings() -> Settings {
     let Some(path) = settings_path() else { return Settings::default() };
     match std::fs::read_to_string(&path) {
         Ok(text) => match Settings::parse(&text) {
-            Ok(s) => s,
+            Ok(s) => {
+                // The store keeps each version in its own folder, so the Run entry written by an older version points at a
+                // folder that no longer exists after an update: write it again at every start.
+                if s.start_with_windows {
+                    win::startup::set(true);
+                }
+                s
+            }
             Err(e) => {
                 win::log::log(&format!("settings.toml not read ({e}); using the defaults"));
                 Settings::default()
@@ -360,6 +367,8 @@ struct IslandView {
     /// Hold player reports briefly after a user seek so the bar never snaps back.
     seek_hold: HashMap<String, Instant>,
     drag_seek: Option<f32>,
+    notif_scroll: ScrollHandle,
+    clip_scroll: ScrollHandle,
     seek_hover: Option<f32>,
     /// Briefly show the mini bar when the song changes.
     mini_flash: f64,
@@ -589,6 +598,8 @@ impl IslandView {
             shown: HashMap::new(),
             seek_hold: HashMap::new(),
             drag_seek: None,
+            notif_scroll: ScrollHandle::new(),
+            clip_scroll: ScrollHandle::new(),
             seek_hover: None,
             mini_flash: 0.0,
             last_sig: None,
@@ -1342,8 +1353,10 @@ impl IslandView {
     fn inset_glass_shape(&self, r: RectF, (top, bottom): (f32, f32)) -> ([f32; 4], f32) {
         let scale = self.scale;
         let (g, radius) = geometry::glass_shape(r, (top, bottom));
-        let inset = 1.0_f32;
-        let top_inset = if top > 0.5 { inset } else { 0.0 };
+        // No inset: a ring between the glass and the shape's edge shows the raw desktop as a pale outline (issue 13); the exact
+        // window region already cuts the glass at the shape.
+        let inset = 0.0_f32;
+        let top_inset = 0.0_f32;
         let gx = g.x * scale + inset;
         let gy = g.y * scale + top_inset;
         let gw = (g.w * scale - 2.0 * inset).max(0.0);
@@ -2244,10 +2257,28 @@ impl IslandView {
             )
     }
 
+    /// A vertically scrolling list that fills the space it is given, with a thin scrollbar thumb on its right while it overflows.
+    fn scrolled(&self, id: &'static str, handle: &ScrollHandle, inner: Div) -> Div {
+        let k = self.layout.scale;
+        let max = f32::from(handle.max_offset().y);
+        let view = f32::from(handle.bounds().size.height);
+        let thumb = (max > 1.0 && view > 1.0).then(|| {
+            let th = (view * view / (view + max)).clamp(18.0 * k, view);
+            let at = (-f32::from(handle.offset().y) / max).clamp(0.0, 1.0) * (view - th);
+            div().absolute().right(px(0.0)).top(px(at)).w(px(3.0 * k)).h(px(th)).rounded_full().bg(rgba(self.pal.sep))
+        });
+        div()
+            .relative()
+            .flex_1()
+            .min_h(px(0.0))
+            .child(inner.id(id).track_scroll(handle).overflow_y_scroll().absolute().top_0().left_0().right_0().bottom_0().pr(px(6.0 * k)))
+            .children(thumb)
+    }
+
     fn notifications_body(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let k = self.layout.scale;
-        let mut col = div().flex_1().flex().flex_col().gap(px(6.0 * k)).overflow_hidden();
-        for n in self.feed.items().take(3) {
+        let mut col = div().flex().flex_col().gap(px(6.0 * k));
+        for n in self.feed.items() {
             col = col.child(self.notif_card(window, n, false, cx));
         }
         if self.feed.is_empty() {
@@ -2258,7 +2289,7 @@ impl IslandView {
             };
             col = col.child(div().p(px(8.0 * k)).text_color(rgb(self.pal.dim)).text_size(px(12.0 * k)).child(msg));
         }
-        col
+        self.scrolled("notif-list", &self.notif_scroll, col)
     }
 
     fn chip(
@@ -2375,8 +2406,8 @@ impl IslandView {
                     .on_click(cx.listener(|this, _, window, cx| this.begin_search(window, cx)))
             });
 
-        let mut list = div().flex_1().flex().flex_col().gap(px(3.0 * k)).overflow_hidden();
-        for e in entries.iter().take(4) {
+        let mut list = div().flex().flex_col().gap(px(3.0 * k));
+        for e in entries.iter().take(200) {
             let (id, text, pinned, img_meta) = (e.id, e.text.clone(), e.pinned, e.image);
             let row_h = if img_meta.is_some() { 44.0 * k } else { 32.0 * k };
             let thumb = img_meta.and_then(|m| self.clip_images.get(&m.hash)).and_then(|(_, raw)| self.pic(&Some(raw.clone())));
@@ -2501,7 +2532,7 @@ impl IslandView {
                     ),
             );
         }
-        div().flex_1().flex().flex_col().gap(px(6.0 * k)).child(header).child(list)
+        div().flex_1().min_h(px(0.0)).flex().flex_col().gap(px(6.0 * k)).child(header).child(self.scrolled("clip-list", &self.clip_scroll, list))
     }
 
     fn toggle(&self, id: &'static str, label: &'static str, on: bool, cx: &mut Context<Self>, f: fn(&mut Settings)) -> impl IntoElement {
@@ -3523,7 +3554,9 @@ impl Render for IslandView {
         let k = l.scale;
         let r = geometry::shape(&l, p, peek_v);
         let (top, bottom) = geometry::radii(&l, p, r);
-        let ear = geometry::notch_ear(self.settings.style, k, r);
+        // The ears are drawn by us, outside the glass: over a translucent backdrop they would show the raw desktop (a different
+        // shade, no blur, an outline). Only Solid, which is opaque, keeps them; glass looks get a plain straight-sided notch.
+        let ear = if self.settings.backdrop == Backdrop::Solid { geometry::notch_ear(self.settings.style, k, r) } else { 0.0 };
         let rt = if top > 0.5 { (top * scale).round() as i32 } else { 0 };
         let rb = if bottom > 0.5 { (bottom * scale).round() as i32 } else { 0 };
         let ear_px = if ear > 0.5 && rt == 0 { (ear * scale).round() as i32 } else { 0 };
@@ -3716,15 +3749,10 @@ impl Render for IslandView {
                     let oy = f32::from(b.origin.y);
                     let x0 = ox + ear + 0.5;
                     let x1 = ox + ear + w_body - 0.5;
-                    let y0 = oy + 0.5;
                     let y1 = oy + h_body - 0.5;
                     let mut pb = PathBuilder::stroke(px(1.0));
-                    pb.move_to(point(px(ox), px(y0)));
-                    pb.cubic_bezier_to(
-                        point(px(x0), px(oy + ear)),
-                        point(px(ox + ear * KAPPA), px(y0)),
-                        point(px(x0), px(oy + ear * (1.0 - KAPPA))),
-                    );
+                    // No outline along the ears or the screen's top edge: the notch starts below them.
+                    pb.move_to(point(px(x0), px(oy + ear)));
                     pb.line_to(point(px(x0), px(y1 - b_rad)));
                     pb.cubic_bezier_to(
                         point(px(x0 + b_rad), px(y1)),
@@ -3738,11 +3766,6 @@ impl Render for IslandView {
                         point(px(x1), px(y1 - b_rad * (1.0 - KAPPA))),
                     );
                     pb.line_to(point(px(x1), px(oy + ear)));
-                    pb.cubic_bezier_to(
-                        point(px(ox + ear * 2.0 + w_body), px(y0)),
-                        point(px(x1), px(oy + ear * (1.0 - KAPPA))),
-                        point(px(ox + ear + w_body + ear * (1.0 - KAPPA)), px(y0)),
-                    );
                     if let Ok(path) = pb.build() {
                         window.paint_path(path, border_col);
                     }
@@ -3766,7 +3789,11 @@ impl Render for IslandView {
                     .rounded_tr(px(top))
                     .rounded_bl(px(bottom))
                     .rounded_br(px(bottom))
-                    .border_1()
+                    // A notch is part of the screen's top edge: no outline along it.
+                    .when(top > 0.5, |d| d.border_t_1())
+                    .border_l_1()
+                    .border_r_1()
+                    .border_b_1()
                     .border_color(rgba(self.pal.border)),
             );
             root = root.child(shape);
