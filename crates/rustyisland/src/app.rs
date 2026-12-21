@@ -145,12 +145,27 @@ fn frac_in(b: &Bounds<Pixels>, x: Pixels) -> f32 {
     ((f32::from(x) - f32::from(b.origin.x)) / w).clamp(0.0, 1.0)
 }
 
+/// Set when rustyfiles is a portable copy: the island then keeps its files in the add-on's own folder inside it.
+pub fn portable() -> Option<&'static island_core::portable::Portable> {
+    static P: std::sync::OnceLock<Option<island_core::portable::Portable>> = std::sync::OnceLock::new();
+    P.get_or_init(|| {
+        let exe = std::env::current_exe().ok()?;
+        let cfg = std::env::var_os("RUSTYFILES_CONFIG_DIR").filter(|d| !d.is_empty()).map(PathBuf::from);
+        island_core::portable::detect(&exe, cfg.as_deref(), &|p| p.is_file())
+    })
+    .as_ref()
+}
+
+/// The island's data folder: `%APPDATA%\rustyisland`, or the add-on's own folder in a portable copy.
+pub fn data_dir() -> Option<PathBuf> {
+    if let Some(p) = portable() {
+        return Some(p.own.clone());
+    }
+    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("rustyisland"))
+}
+
 pub fn settings_path() -> Option<PathBuf> {
-    Some(
-        PathBuf::from(std::env::var_os("APPDATA")?)
-            .join("rustyisland")
-            .join("settings.toml"),
-    )
+    Some(data_dir()?.join("settings.toml"))
 }
 
 /// rustyfiles passes `--lang <code>` ("fr-FR", "zh-CN", "tr", or "system") when launching the island.
@@ -243,7 +258,7 @@ fn load_settings() -> Settings {
                 ..Settings::default()
             };
             let _ = std::fs::write(&path, s.to_toml());
-            win::startup::set(true);
+            win::startup::set(s.start_with_windows);
             s
         }
     }

@@ -3,7 +3,7 @@
 use std::io::Write;
 
 fn path() -> Option<std::path::PathBuf> {
-    Some(std::path::PathBuf::from(std::env::var_os("APPDATA")?).join("rustyisland").join("log.txt"))
+    Some(crate::app::data_dir()?.join("log.txt"))
 }
 
 pub fn log(msg: &str) {

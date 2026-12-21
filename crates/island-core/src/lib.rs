@@ -14,6 +14,7 @@ pub mod marquee;
 pub mod media;
 pub mod motion;
 pub mod notifications;
+pub mod portable;
 pub mod settings;
 pub mod state;
 pub mod stopwatch;

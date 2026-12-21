@@ -14,6 +14,9 @@ fn rustyfiles_dir() -> Option<PathBuf> {
     if let Some(d) = std::env::var_os("RUSTYFILES_CONFIG_DIR").filter(|d| !d.is_empty()) {
         return Some(PathBuf::from(d));
     }
+    if let Some(p) = crate::app::portable() {
+        return Some(p.rustyfiles.clone());
+    }
     Some(PathBuf::from(std::env::var_os("APPDATA")?).join("rustyfiles"))
 }
 
