@@ -150,6 +150,7 @@ type EventTx = Tx;
 fn run(out: EventTx) {
     super::init_com();
     let Ok(en) = (unsafe { CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) }) else {
+        super::log::log("volume: no device enumerator, watcher off");
         return;
     };
     let (tx, rx): (Sender<Msg>, Receiver<Msg>) = mpsc::channel();
@@ -157,6 +158,9 @@ fn run(out: EventTx) {
     let _ = unsafe { en.RegisterEndpointNotificationCallback(&events) };
 
     let mut attached = Attached::open(&en, &tx);
+    if attached.is_none() {
+        super::log::log("volume: no default audio endpoint yet, retrying");
+    }
     let mut last_level = attached.as_ref().map(|a| a.level());
     if let Some((level, muted)) = last_level {
         if !out.send(Event::Volume { level, muted, external: false }) {
@@ -165,13 +169,38 @@ fn run(out: EventTx) {
         }
     }
 
-    while let Ok(msg) = rx.recv() {
+    loop {
+        // The audio service is not always up when the island starts at sign-in; an unattached
+        // watcher would never see a volume change again, so keep retrying until it sticks.
+        let msg = if attached.is_some() {
+            match rx.recv() {
+                Ok(m) => m,
+                Err(_) => break,
+            }
+        } else {
+            match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(m) => m,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    attached = Attached::open(&en, &tx);
+                    if let Some((level, muted)) = attached.as_ref().map(|a| a.level()) {
+                        super::log::log("volume: endpoint attached");
+                        last_level = Some((level, muted));
+                        if !out.send(Event::Volume { level, muted, external: false }) {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        };
         match msg {
             Msg::Devices => {
                 while rx.recv_timeout(BURST).is_ok() {}
                 drop(attached.take());
                 attached = Attached::open(&en, &tx);
                 if let Some((level, muted)) = attached.as_ref().map(|a| a.level()) {
+                    super::log::log("volume: endpoint re-attached");
                     last_level = Some((level, muted));
                     if !out.send(Event::Volume { level, muted, external: false }) {
                         break;
