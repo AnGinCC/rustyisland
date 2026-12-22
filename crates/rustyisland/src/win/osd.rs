@@ -12,10 +12,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{KEYEVENTF_KEYUP, VK_VOLUME_MUTE, keybd_event};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, IsWindow, IsWindowVisible, ShowWindow, SW_HIDE,
+    FindWindowExW, GetWindowRect, IsWindow, IsWindowVisible, ShowWindow, SW_HIDE,
 };
 use windows::core::w;
 
@@ -26,19 +26,22 @@ const TICK: Duration = Duration::from_millis(250);
 static STOP: AtomicUsize = AtomicUsize::new(0);
 static THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 
-/// Every shell flyout host `(hwnd, visible)` — handles as `usize` for the same reason: `XamlExplorerHostIslandWindow` on Windows 11 (volume,
-/// brightness, media, and whatever else Explorer hosts — including the stuck empty one that caused
-/// dead clicks), `NativeHWNDHost` on Windows 10. `FindWindowExW`, not `EnumWindows`: the stuck flyout
-/// is skipped by `EnumWindows` but found this way. Only the class is checked: flyouts that lack the
-/// composition bridge children used to slip past `find_osd` and stay on top of the island forever.
-fn flyout_hosts() -> Vec<(usize, bool)> {
+/// Every shell flyout host `(hwnd, visible, rect)` — handles as `usize` for the same reason:
+/// `XamlExplorerHostIslandWindow` on Windows 11 (volume, brightness, media, and whatever else
+/// Explorer hosts — including the stuck empty one that caused dead clicks), `NativeHWNDHost` on
+/// Windows 10. `FindWindowExW`, not `EnumWindows`: the stuck flyout is skipped by `EnumWindows`
+/// but found this way. Only the class is checked: flyouts that lack the composition bridge
+/// children used to slip past `find_osd` and stay on top of the island forever.
+fn flyout_hosts() -> Vec<(usize, bool, RECT)> {
     let mut out = Vec::new();
     unsafe {
         for cls in [w!("XamlExplorerHostIslandWindow"), w!("NativeHWNDHost")] {
             let mut after = None;
             while let Ok(hwnd) = FindWindowExW(None, after, cls, None) {
                 after = Some(hwnd);
-                out.push((hwnd.0 as usize, IsWindowVisible(hwnd).as_bool()));
+                let mut rect = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut rect);
+                out.push((hwnd.0 as usize, IsWindowVisible(hwnd).as_bool(), rect));
             }
         }
     }
@@ -72,9 +75,14 @@ fn run() {
             triggered = true;
             trigger_creation();
         }
-        for (raw, visible) in hosts {
+        for (raw, visible, rect) in hosts {
             let hwnd = HWND(raw as *mut _);
-            if !visible || !valid(hwnd) {
+            // Only small hosts are shell OSDs. The same class also hosts interactive flyouts —
+            // Task Switching (the touchpad/Alt-Tab switcher) is a fullscreen host; hiding it
+            // closed the switcher the moment it opened. Panels like Quick Settings are tall too.
+            let w = rect.right - rect.left;
+            let h = rect.bottom - rect.top;
+            if !visible || !valid(hwnd) || w > 1200 || h > 350 {
                 continue;
             }
             unsafe {
