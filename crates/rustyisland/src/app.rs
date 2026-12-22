@@ -212,6 +212,15 @@ fn clip_png_path(hash: u64) -> Option<PathBuf> {
     Some(clips_dir()?.join(format!("{hash:016x}.png")))
 }
 
+/// The settings file as it is right now, without `load_settings`' first-start side effects (the log
+/// line and the Run-key rewrite). `reconcile` polls this every couple of seconds; `None` while the
+/// file is missing or mid-write, so callers keep the windows they already have.
+fn read_settings() -> Option<Settings> {
+    let path = settings_path()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    Settings::parse(&text).ok()
+}
+
 fn load_settings() -> Settings {
     let Some(path) = settings_path() else {
         return Settings::default();
@@ -477,7 +486,8 @@ fn reconcile(
     owner_pid: Option<u32>,
     wins: &Rc<RefCell<Vec<AnyWindowHandle>>>,
 ) {
-    let s = load_settings();
+    // A missing or half-written settings file keeps the windows already open rather than flapping.
+    let Some(s) = read_settings() else { return };
     let displays = app.displays();
     let primary_id = app.primary_display().map(|d| d.id());
 
@@ -596,6 +606,8 @@ struct IslandView {
     last_update_check: f64,
     last_topmost: f64,
     last_region: f64,
+    /// The foreign window last seen over the island at the pointer (dead-zone diagnosis).
+    cover_hit: Option<isize>,
     media_cmd: Sender<Cmd>,
     toast_cmd: Sender<win::toasts::ToastCmd>,
     rows: Vec<Row>,
@@ -884,6 +896,7 @@ impl IslandView {
             last_update_check: 0.0,
             last_topmost: 0.0,
             last_region: 0.0,
+            cover_hit: None,
             media_cmd,
             toast_cmd,
             rows: Vec::new(),
@@ -1098,6 +1111,27 @@ impl IslandView {
             px_,
             py_,
         );
+
+        // Dead-zone watch: with the pointer inside the open island, ask Windows what a click there
+        // would hit. Anything but our hwnd is what eats the clicks — log it once per window.
+        if inside && self.island.mode() == Mode::Open {
+            let hit = self
+                .hwnd
+                .and_then(|h| win::window::cover_at((px_ * scale) as i32, (py_ * scale) as i32, h));
+            let id = hit.as_ref().map(|(h, _, _)| h.0 as isize);
+            if id != self.cover_hit {
+                self.cover_hit = id;
+                if let Some((_, name, topmost)) = hit {
+                    win::log::log(&format!(
+                        "cover over island: {name} topmost={topmost} at ({},{})",
+                        (px_ * scale) as i32,
+                        (py_ * scale) as i32
+                    ));
+                }
+            }
+        } else if self.cover_hit.is_some() {
+            self.cover_hit = None;
+        }
 
         let mode_before = self.island.mode();
         let vis_before = self.island.visible();

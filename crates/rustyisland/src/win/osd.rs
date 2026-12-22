@@ -1,9 +1,9 @@
 //! Hides the shell's own volume / brightness / media OSD while the island runs, so the island's
-//! mini OSD is the only one on screen. Windows keeps those popups in one dedicated host window —
+//! mini OSD is the only one on screen. Windows keeps those popups in dedicated host windows —
 //! `XamlExplorerHostIslandWindow` on Windows 11, `NativeHWNDHost` on Windows 10 — which we find by
-//! its class hierarchy and keep minimized on a timer. Same approach as HideVolumeOSD and
-//! FluentFlyout; undocumented internals, so a Windows update can break it. The host is restored on
-//! exit.
+//! class and keep hidden on a timer (hidden, not minimized: a "minimized" flyout host stays
+//! hit-testable and once sat invisibly on top of the island, eating tab clicks). Same approach as
+//! HideVolumeOSD and FluentFlyout; undocumented internals, so a Windows update can break it.
 
 #![allow(non_snake_case)]
 
@@ -15,7 +15,7 @@ use std::time::Duration;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{KEYEVENTF_KEYUP, VK_VOLUME_MUTE, keybd_event};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, IsWindow, ShowWindow, SW_MINIMIZE, SW_RESTORE,
+    FindWindowExW, IsWindow, IsWindowVisible, ShowWindow, SW_HIDE,
 };
 use windows::core::w;
 
@@ -25,42 +25,24 @@ const TICK: Duration = Duration::from_millis(250);
 
 static STOP: AtomicUsize = AtomicUsize::new(0);
 static THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
-/// The host window we minimized, kept so `shutdown` can restore it.
-static OSD: AtomicUsize = AtomicUsize::new(0);
 
-fn find_osd() -> Option<HWND> {
+/// Every shell flyout host `(hwnd, visible)` — handles as `usize` for the same reason: `XamlExplorerHostIslandWindow` on Windows 11 (volume,
+/// brightness, media, and whatever else Explorer hosts — including the stuck empty one that caused
+/// dead clicks), `NativeHWNDHost` on Windows 10. `FindWindowExW`, not `EnumWindows`: the stuck flyout
+/// is skipped by `EnumWindows` but found this way. Only the class is checked: flyouts that lack the
+/// composition bridge children used to slip past `find_osd` and stay on top of the island forever.
+fn flyout_hosts() -> Vec<(usize, bool)> {
+    let mut out = Vec::new();
     unsafe {
-        // Windows 11 (incl. 25H2): XamlExplorerHostIslandWindow > composition bridge > XAML source.
-        let mut after = None;
-        while let Ok(outer) = FindWindowExW(None, after, w!("XamlExplorerHostIslandWindow"), None) {
-            after = Some(outer);
-            let Ok(inner) =
-                FindWindowExW(Some(outer), None, w!("Windows.UI.Composition.DesktopWindowContentBridge"), None)
-            else {
-                continue;
-            };
-            if FindWindowExW(Some(inner), None, w!("DesktopWindowXamlSource"), None).is_ok() {
-                return Some(outer);
+        for cls in [w!("XamlExplorerHostIslandWindow"), w!("NativeHWNDHost")] {
+            let mut after = None;
+            while let Ok(hwnd) = FindWindowExW(None, after, cls, None) {
+                after = Some(hwnd);
+                out.push((hwnd.0 as usize, IsWindowVisible(hwnd).as_bool()));
             }
         }
-        // Same host without requiring the XAML source child.
-        let mut after = None;
-        while let Ok(outer) = FindWindowExW(None, after, w!("XamlExplorerHostIslandWindow"), None) {
-            after = Some(outer);
-            if FindWindowExW(Some(outer), None, w!("Windows.UI.Composition.DesktopWindowContentBridge"), None).is_ok() {
-                return Some(outer);
-            }
-        }
-        // Windows 10 classic OSD.
-        let mut after = None;
-        while let Ok(outer) = FindWindowExW(None, after, w!("NativeHWNDHost"), None) {
-            after = Some(outer);
-            if FindWindowExW(Some(outer), None, w!("DirectUIHWND"), None).is_ok() {
-                return Some(outer);
-            }
-        }
-        None
     }
+    out
 }
 
 /// The host only exists once Windows has shown an OSD; two mute presses create it (mute on, then
@@ -80,23 +62,26 @@ fn valid(hwnd: HWND) -> bool {
 }
 
 fn run() {
-    let mut hwnd = HWND::default();
     let mut triggered = false;
     loop {
         if STOP.load(Ordering::Relaxed) != 0 {
             break;
         }
-        if !valid(hwnd) {
-            hwnd = find_osd().unwrap_or_default();
-            if !valid(hwnd) && !triggered {
-                triggered = true;
-                trigger_creation();
-            }
+        let hosts = flyout_hosts();
+        if hosts.is_empty() && !triggered {
+            triggered = true;
+            trigger_creation();
         }
-        if valid(hwnd) {
-            OSD.store(hwnd.0 as usize, Ordering::Relaxed);
+        for (raw, visible) in hosts {
+            let hwnd = HWND(raw as *mut _);
+            if !visible || !valid(hwnd) {
+                continue;
+            }
             unsafe {
-                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                // SW_HIDE, not SW_MINIMIZE: these hosts stay hit-testable while "minimized" — a stuck
+                // flyout went on eating island clicks invisibly. Windows re-shows the host itself
+                // the next time a flyout is needed, so hiding needs no restore on exit.
+                let _ = ShowWindow(hwnd, SW_HIDE);
             }
         }
         std::thread::sleep(TICK);
@@ -115,18 +100,13 @@ pub fn spawn() {
     log("osd watchdog started");
 }
 
-/// Stops the thread and restores the OSD host. Called on exit; safe to call twice.
+/// Stops the thread. Called on exit; safe to call twice. Hidden flyout hosts are left hidden —
+/// Windows shows them again the next time it needs one.
 pub fn shutdown() {
     STOP.store(1, Ordering::Relaxed);
     let t = THREAD.lock().unwrap().take();
     if let Some(t) = t {
         let _ = t.join();
-    }
-    let old = OSD.swap(0, Ordering::Relaxed);
-    if old != 0 {
-        unsafe {
-            let _ = ShowWindow(HWND(old as *mut _), SW_RESTORE);
-        }
     }
     log("osd watchdog stopped");
 }

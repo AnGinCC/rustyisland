@@ -19,11 +19,12 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DROPSHADOW, CallWindowProcW, DefWindowProcW, GCL_STYLE, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC, GetClassLongPtrW,
-    GetCursorPos, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IsWindowVisible, MA_NOACTIVATE, MINMAXINFO, SC_MINIMIZE,
-    SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
-    SetClassLongPtrW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, WM_GETMINMAXINFO, WM_MOUSEACTIVATE, WM_NCCALCSIZE,
-    WM_NCDESTROY, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING, WNDPROC, WS_CAPTION, WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    GetClassNameW, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IsWindowVisible, MA_NOACTIVATE, MINMAXINFO,
+    SC_MINIMIZE, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+    SWP_NOZORDER, SetClassLongPtrW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, WM_GETMINMAXINFO, WM_MOUSEACTIVATE,
+    WM_NCCALCSIZE, WM_NCDESTROY, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING, WNDPROC, WindowFromPoint, WS_CAPTION, WS_CLIPSIBLINGS,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+    WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 static FOCUSABLE: AtomicBool = AtomicBool::new(false);
@@ -166,6 +167,27 @@ pub fn cursor() -> Option<(i32, i32)> {
     Some((p.x, p.y))
 }
 
+/// What Windows would hand a click at a physical screen point to, when it is not `own`: the window,
+/// its class name and whether it is topmost. Used to name the culprit behind a "dead zone" over
+/// the island — something else sitting on top eats the clicks.
+pub fn cover_at(x: i32, y: i32, own: HWND) -> Option<(HWND, String, bool)> {
+    unsafe {
+        let hit = WindowFromPoint(POINT { x, y });
+        if hit.0 as usize == 0 || hit == own {
+            return None;
+        }
+        let mut buf = [0u16; 128];
+        let n = GetClassNameW(hit, &mut buf);
+        let name = if n > 0 {
+            String::from_utf16_lossy(&buf[..n as usize])
+        } else {
+            "?".to_string()
+        };
+        let topmost = GetWindowLongPtrW(hit, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
+        Some((hit, name, topmost))
+    }
+}
+
 /// Clips the window to the island's exact rounded shape (physical px, client coordinates).
 /// When `ear > 0 && top == 0`, adds outward-flared concave top-left & top-right notch ears.
 /// Uses `bRedraw = false` so setting the region never forces synchronous GDI repaints while animating or typing.
@@ -255,6 +277,12 @@ pub fn place(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
 pub fn force_topmost(hwnd: HWND) {
     unsafe {
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        // SetWindowPos fixes the z-order band; if the WS_EX_TOPMOST style bit itself was cleared the
+        // next window can still settle above us, so keep the bit set too.
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        if ex & WS_EX_TOPMOST.0 == 0 {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex | WS_EX_TOPMOST.0) as isize);
+        }
     }
 }
 
