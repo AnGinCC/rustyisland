@@ -82,7 +82,8 @@ pub fn current(island_monitor: Option<Rect>) -> Cover {
 }
 
 /// Polls foreground coverage off the UI thread every 350 ms and reports only transitions.
-pub fn spawn(tx: super::Tx, mon: std::sync::Arc<std::sync::Mutex<Rect>>) {
+/// Goes to the one view's own channel: each monitor's island hides for its own foreground window.
+pub fn spawn(tx: std::sync::mpsc::Sender<super::Event>, mon: std::sync::Arc<std::sync::Mutex<Rect>>) {
     std::thread::spawn(move || {
         let mut last: Option<Cover> = None;
         loop {

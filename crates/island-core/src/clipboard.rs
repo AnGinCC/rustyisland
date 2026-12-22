@@ -113,6 +113,18 @@ impl History {
         }
     }
 
+    /// Pin or unpin one entry outright; used to mirror an edit made on another window.
+    pub fn set_pinned(&mut self, id: u64, pinned: bool) -> bool {
+        match self.entries.iter_mut().find(|e| e.id == id) {
+            Some(e) => {
+                let changed = e.pinned != pinned;
+                e.pinned = pinned;
+                changed
+            }
+            None => false,
+        }
+    }
+
     pub fn remove(&mut self, id: u64) -> bool {
         let before = self.entries.len();
         self.entries.retain(|e| e.id != id);

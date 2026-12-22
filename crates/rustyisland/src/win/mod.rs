@@ -22,8 +22,10 @@ pub mod window;
 use island_core::calendar::CalOccurrence;
 use island_core::cover::Cover;
 use island_core::notifications::Notif;
+use island_core::settings::Settings;
 
 /// What the background threads tell the view. The view drains them when polled.
+#[derive(Clone)]
 pub enum Event {
     Clip(String),
     ClipImage(clipboard::ClipImage),
@@ -60,6 +62,11 @@ pub enum Event {
     Cover(Cover),
     /// A second start of the program: show the settings.
     OpenSettings,
+    /// Settings changed on one island ("every monitor" included): the others apply them too.
+    Settings(Settings),
+    /// The clipboard history changed on one island (pin/remove): the others apply the same edit.
+    HistoryPin { id: u64, pinned: bool },
+    HistoryRemove { id: u64 },
     Quit,
 }
 
@@ -70,7 +77,33 @@ pub static CLIPBOARD_ON: AtomicBool = AtomicBool::new(true);
 pub static TOASTS_ON: AtomicBool = AtomicBool::new(true);
 pub static MUSIC_ON: AtomicBool = AtomicBool::new(true);
 
-pub type Tx = std::sync::mpsc::Sender<Event>;
+/// Fans an event out to every island view (one per monitor in "every monitor" mode). Each view
+/// subscribes its own channel; dead subscribers are dropped on send. `send` returns false when
+/// nobody is listening anymore, which is how the watcher threads know to exit.
+#[derive(Clone, Default)]
+pub struct Tx {
+    subs: std::sync::Arc<std::sync::Mutex<Vec<std::sync::mpsc::Sender<Event>>>>,
+}
+
+impl Tx {
+    pub fn send(&self, ev: Event) -> bool {
+        let mut subs = self.subs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut alive = false;
+        subs.retain(|s| {
+            let ok = s.send(ev.clone()).is_ok();
+            alive |= ok;
+            ok
+        });
+        alive
+    }
+
+    /// A channel that receives every event sent through this `Tx`.
+    pub fn subscribe(&self) -> std::sync::mpsc::Receiver<Event> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.subs.lock().unwrap_or_else(|e| e.into_inner()).push(tx);
+        rx
+    }
+}
 
 pub fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)

@@ -90,7 +90,7 @@ pub fn spawn(tx: Tx) {
                 let has_feeds = !files.is_empty();
                 let occurrences = if has_feeds { load_all(&files, today, offset) } else { Vec::new() };
                 last_fp = Some(fp);
-                if tx.send(Event::Calendar { has_feeds, occurrences }).is_err() {
+                if !tx.send(Event::Calendar { has_feeds, occurrences }) {
                     return;
                 }
             }

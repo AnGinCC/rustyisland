@@ -194,7 +194,7 @@ pub fn spawn(tx: Tx) {
                 let info = build(&formats, &names, first_dow);
                 if last.as_ref() != Some(&info) {
                     last = Some(info.clone());
-                    if tx.send(Event::SysInfo(info)).is_err() {
+                    if !tx.send(Event::SysInfo(info)) {
                         return;
                     }
                 }

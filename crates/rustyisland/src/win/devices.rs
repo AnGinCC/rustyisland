@@ -85,7 +85,7 @@ pub fn spawn(tx: Tx) {
                 logged = summary;
             }
             let found = services.into_iter().chain(entries).flatten();
-            if tx.send(Event::Devices(collect(found))).is_err() {
+            if !tx.send(Event::Devices(collect(found))) {
                 return;
             }
             std::thread::sleep(Duration::from_secs(30));

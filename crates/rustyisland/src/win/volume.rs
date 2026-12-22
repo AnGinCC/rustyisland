@@ -159,7 +159,7 @@ fn run(out: EventTx) {
     let mut attached = Attached::open(&en, &tx);
     let mut last_level = attached.as_ref().map(|a| a.level());
     if let Some((level, muted)) = last_level {
-        if out.send(Event::Volume { level, muted, external: false }).is_err() {
+        if !out.send(Event::Volume { level, muted, external: false }) {
             unsafe { let _ = en.UnregisterEndpointNotificationCallback(&events); }
             return;
         }
@@ -173,7 +173,7 @@ fn run(out: EventTx) {
                 attached = Attached::open(&en, &tx);
                 if let Some((level, muted)) = attached.as_ref().map(|a| a.level()) {
                     last_level = Some((level, muted));
-                    if out.send(Event::Volume { level, muted, external: false }).is_err() {
+                    if !out.send(Event::Volume { level, muted, external: false }) {
                         break;
                     }
                 }
@@ -182,7 +182,7 @@ fn run(out: EventTx) {
                 let changed = last_level.is_none_or(|(pv, pm)| (volume - pv).abs() > 0.002 || muted != pm);
                 if changed {
                     last_level = Some((volume, muted));
-                    if out.send(Event::Volume { level: volume, muted, external: true }).is_err() {
+                    if !out.send(Event::Volume { level: volume, muted, external: true }) {
                         break;
                     }
                 }

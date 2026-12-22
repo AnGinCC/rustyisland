@@ -226,12 +226,12 @@ pub fn spawn(tx: Tx) {
             }
             match read_clipboard() {
                 Some(ClipData::Text(text)) => {
-                    if tx.send(Event::Clip(text)).is_err() {
+                    if !tx.send(Event::Clip(text)) {
                         return;
                     }
                 }
                 Some(ClipData::Image(img)) => {
-                    if tx.send(Event::ClipImage(img)).is_err() {
+                    if !tx.send(Event::ClipImage(img)) {
                         return;
                     }
                 }

@@ -321,14 +321,14 @@ pub fn spawn(tx: Tx) -> mpsc::Sender<Cmd> {
                 if force || rows_changed(&last_rows, &rows, elapsed) {
                     last_rows = rows.clone();
                     last_sent = Instant::now();
-                    if tx.send(Event::Media(rows)).is_err() {
+                    if !tx.send(Event::Media(rows)) {
                         return;
                     }
                 }
             } else if force || !last_rows.is_empty() {
                 last_rows.clear();
                 last_sent = Instant::now();
-                if tx.send(Event::Media(Vec::new())).is_err() {
+                if !tx.send(Event::Media(Vec::new())) {
                     return;
                 }
             }

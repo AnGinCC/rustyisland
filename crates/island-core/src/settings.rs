@@ -41,6 +41,8 @@ pub enum Monitor {
     Primary,
     /// The monitor the pointer is on when it reaches the top edge.
     FollowPointer,
+    /// A closed island at the top of every monitor; a notification peeks on all of them.
+    Every,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

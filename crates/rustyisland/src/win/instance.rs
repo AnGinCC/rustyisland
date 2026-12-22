@@ -53,7 +53,7 @@ pub fn listen(tx: Tx) {
         std::thread::spawn(move || {
             loop {
                 let s = WaitForSingleObject(HANDLE(settings as *mut _), 250);
-                if s == WAIT_OBJECT_0 && tx.send(Event::OpenSettings).is_err() {
+                if s == WAIT_OBJECT_0 && !tx.send(Event::OpenSettings) {
                     return;
                 }
                 let q = WaitForSingleObject(HANDLE(quit as *mut _), 0);

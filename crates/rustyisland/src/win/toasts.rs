@@ -84,7 +84,7 @@ fn deliver(tx: &Tx, sites: &SiteIcons, host: Option<String>, notif: Notif, icon:
     let id = notif.id;
     let known = host.as_ref().and_then(|h| sites.lock().ok()?.get(h).cloned());
     let icon = known.clone().flatten().or(icon);
-    if tx.send(Event::Toast { notif, icon, peek }).is_err() {
+    if !tx.send(Event::Toast { notif, icon, peek }) {
         return false;
     }
     if let (Some(host), None) = (host, known) {

@@ -350,13 +350,30 @@ pub fn run() {
         "start v{} (rf-gpui frameless)",
         env!("CARGO_PKG_VERSION")
     ));
-    let theme = theme_arg();
-    let owner_pid = owner_arg();
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            let settings = load_settings();
+            let theme = theme_arg();
+            let owner_pid = owner_arg();
+
+            // The watcher threads run once and broadcast to every island view (one per monitor in
+            // "every monitor" mode). Each view also gets a private channel for its menu and cover.
+            let events = win::Tx::default();
+            win::instance::listen(events.clone());
+            win::clipboard::spawn(events.clone());
+            let toast_cmd = win::toasts::spawn(events.clone());
+            win::volume::spawn(events.clone());
+            win::brightness::spawn(events.clone());
+            win::sysinfo::spawn(events.clone());
+            win::calendar::spawn(events.clone());
+            win::osd::spawn();
+            win::devices::spawn(events.clone());
+            let media_cmd = win::media::spawn(events.clone());
+            win::CLIPBOARD_ON.store(true, Ordering::Relaxed);
+            win::TOASTS_ON.store(true, Ordering::Relaxed);
+            win::MUSIC_ON.store(true, Ordering::Relaxed);
+
             // right after sign-in the display may not be there yet
             let mut found = cx.primary_display();
             for _ in 0..40 {
@@ -366,55 +383,164 @@ pub fn run() {
                 std::thread::sleep(Duration::from_millis(500));
                 found = cx.primary_display();
             }
-            let Some(display) = found else {
+            if found.is_none() {
                 win::log::log("no display");
                 return;
-            };
-            let b = display.bounds();
-            let m = RectF::new(
-                f32::from(b.origin.x),
-                f32::from(b.origin.y),
-                f32::from(b.size.width),
-                f32::from(b.size.height),
-            );
-            let layout =
-                geometry::layout(settings.style, settings.size_percent, settings.pill_gap, m);
-            let w = layout.window;
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: point(px(w.x), px(w.y)),
-                    size: size(px(w.w), px(w.h)),
-                })),
-                titlebar: None,
-                focus: false,
-                show: true,
-                kind: WindowKind::PopUp,
-                is_movable: false,
-                is_resizable: false,
-                is_minimizable: false,
-                window_min_size: Some(size(px(1.0), px(1.0))),
-                // draw at display refresh rate even while another app has keyboard focus
-                inactive_frame_interval: None,
-                // ALWAYS Transparent: DWM Mica/Acrylic turn flat grey on WS_EX_NOACTIVATE tool windows;
-                // all glass backdrops are rendered by rf-glass behind the exact island shape.
-                window_background: WindowBackgroundAppearance::Transparent,
-                ..Default::default()
-            };
-            // Open directly via open_window_sync (NOT gpui_kit::open_window) so gpui_base::Root /
-            // gpui_component::WindowState never paint an opaque white #FFFFFF background behind the island.
-            match cx.open_window_sync(options, move |window, cx| {
-                cx.new(|cx| IslandView::new(settings, layout, m, theme, owner_pid, window, cx))
-            }) {
-                Ok(_) => win::log::log("window open"),
-                Err(e) => win::log::log(&format!("window failed: {e:#}")),
             }
+
+            let shared = Shared {
+                events,
+                media_cmd,
+                toast_cmd,
+            };
+            let wins = Rc::new(RefCell::new(Vec::<AnyWindowHandle>::new()));
+            reconcile(cx, &shared, theme, owner_pid, &wins);
+            // Keep the window set in step with the displays and the Monitor setting (hot-plug included).
+            let shared_loop = shared.clone();
+            let wins_loop = wins.clone();
+            cx.spawn(async move |cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(2))
+                        .await;
+                    cx.update(|app| reconcile(app, &shared_loop, theme, owner_pid, &wins_loop));
+                }
+            })
+            .detach();
         });
+}
+
+/// Opens the island window on one display.
+fn open_island(
+    app: &mut App,
+    display: &Rc<dyn PlatformDisplay>,
+    shared: &Shared,
+    theme: Option<bool>,
+    owner_pid: Option<u32>,
+    is_primary: bool,
+) -> Option<AnyWindowHandle> {
+    let s = load_settings();
+    let b = display.bounds();
+    let m = RectF::new(
+        f32::from(b.origin.x),
+        f32::from(b.origin.y),
+        f32::from(b.size.width),
+        f32::from(b.size.height),
+    );
+    let layout = geometry::layout(s.style, s.size_percent, s.pill_gap, m);
+    let w = layout.window;
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds {
+            origin: point(px(w.x), px(w.y)),
+            size: size(px(w.w), px(w.h)),
+        })),
+        titlebar: None,
+        focus: false,
+        show: true,
+        kind: WindowKind::PopUp,
+        is_movable: false,
+        is_resizable: false,
+        is_minimizable: false,
+        window_min_size: Some(size(px(1.0), px(1.0))),
+        // draw at display refresh rate even while another app has keyboard focus
+        inactive_frame_interval: None,
+        // ALWAYS Transparent: DWM Mica/Acrylic turn flat grey on WS_EX_NOACTIVATE tool windows;
+        // all glass backdrops are rendered by rf-glass behind the exact island shape.
+        window_background: WindowBackgroundAppearance::Transparent,
+        ..Default::default()
+    };
+    // Open directly via open_window_sync (NOT gpui_kit::open_window) so gpui_base::Root /
+    // gpui_component::WindowState never paint an opaque white #FFFFFF background behind the island.
+    match app.open_window_sync(options, move |window, cx| {
+        cx.new(|cx| {
+            IslandView::new(s, layout, m, theme, owner_pid, shared.clone(), is_primary, window, cx)
+        })
+    }) {
+        Ok(h) => {
+            win::log::log("window open");
+            Some(h.into())
+        }
+        Err(e) => {
+            win::log::log(&format!("window failed: {e:#}"));
+            None
+        }
+    }
+}
+
+/// Makes the open island windows match the Monitor setting and the connected displays:
+/// "every monitor" keeps one per display, the others keep a single island (which moves itself
+/// under "follows pointer"). Runs at startup and every couple of seconds for display changes.
+fn reconcile(
+    app: &mut App,
+    shared: &Shared,
+    theme: Option<bool>,
+    owner_pid: Option<u32>,
+    wins: &Rc<RefCell<Vec<AnyWindowHandle>>>,
+) {
+    let s = load_settings();
+    let displays = app.displays();
+    let primary_id = app.primary_display().map(|d| d.id());
+
+    // Which display each open window is actually on (it can move under "follows pointer").
+    let mut entries: Vec<(Option<DisplayId>, AnyWindowHandle)> = Vec::new();
+    for &h in wins.borrow().iter() {
+        let disp = app
+            .update_window(h, |_, w, cx| w.display(cx).map(|d| d.id()))
+            .ok()
+            .flatten();
+        entries.push((disp, h));
+    }
+
+    // The displays that should have an island right now.
+    let desired: Vec<DisplayId> = match s.monitor {
+        Monitor::Every => displays.iter().map(|d| d.id()).collect(),
+        Monitor::Primary => primary_id.into_iter().collect(),
+        Monitor::FollowPointer => entries
+            .first()
+            .and_then(|(d, _)| *d)
+            .or(primary_id)
+            .into_iter()
+            .collect(),
+    };
+
+    // Close windows on displays that are gone or no longer wanted.
+    let mut keep: Vec<(Option<DisplayId>, AnyWindowHandle)> = Vec::new();
+    for (disp, h) in entries {
+        if disp.map(|id| desired.contains(&id)).unwrap_or(false) {
+            keep.push((disp, h));
+        } else {
+            let _ = app.update_window(h, |_, w, _| w.remove_window());
+        }
+    }
+
+    // Open islands on wanted displays that have none.
+    for id in desired {
+        if keep.iter().any(|(d, _)| *d == Some(id)) {
+            continue;
+        }
+        if let Some(d) = displays.iter().find(|d| d.id() == id) {
+            if let Some(h) = open_island(app, d, shared, theme, owner_pid, Some(id) == primary_id) {
+                keep.push((Some(id), h));
+            }
+        }
+    }
+
+    *wins.borrow_mut() = keep.into_iter().map(|(_, h)| h).collect();
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ClipView {
     All,
     Snippets,
+}
+
+/// What every island view shares: the broadcast event bus and the worker command channels.
+/// One view exists per monitor in "every monitor" mode; the watchers themselves run once.
+#[derive(Clone)]
+struct Shared {
+    events: win::Tx,
+    media_cmd: Sender<Cmd>,
+    toast_cmd: Sender<win::toasts::ToastCmd>,
 }
 
 struct IslandView {
@@ -458,7 +584,12 @@ struct IslandView {
     searching: bool,
     focus: FocusHandle,
     rx: Receiver<Event>,
+    /// This view's private channel: its context-menu choice and its own monitor's cover state.
+    rx_ui: Receiver<Event>,
+    ui_tx: Sender<Event>,
     tx: win::Tx,
+    /// On the primary display: second-launch settings and update hand-overs land here only.
+    is_primary: bool,
     /// The right-click menu is up: the panel stays as it is.
     menu_open: bool,
     devices: Vec<island_core::devices::Device>,
@@ -560,6 +691,8 @@ impl IslandView {
         monitor: RectF,
         theme: Option<bool>,
         owner_pid: Option<u32>,
+        shared: Shared,
+        is_primary: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -610,21 +743,13 @@ impl IslandView {
         tabs.push(Tab::Settings);
         island.set_available(&tabs);
 
-        let (tx, rx) = channel();
-        win::instance::listen(tx.clone());
-        win::clipboard::spawn(tx.clone());
-        let toast_cmd = win::toasts::spawn(tx.clone());
-        win::cover::spawn(tx.clone(), cover_mon.clone());
-        win::volume::spawn(tx.clone());
-        win::brightness::spawn(tx.clone());
-        win::sysinfo::spawn(tx.clone());
-        win::calendar::spawn(tx.clone());
-        win::osd::spawn();
-        win::devices::spawn(tx.clone());
-        let media_cmd = win::media::spawn(tx.clone());
-        win::CLIPBOARD_ON.store(true, Ordering::Relaxed);
-        win::TOASTS_ON.store(true, Ordering::Relaxed);
-        win::MUSIC_ON.store(true, Ordering::Relaxed);
+        // The watcher threads run once for the whole app and broadcast to every view; this view
+        // subscribes its own channel and keeps a private one for its menu and monitor cover.
+        let (ui_tx, rx_ui) = channel();
+        let rx = shared.events.subscribe();
+        win::cover::spawn(ui_tx.clone(), cover_mon.clone());
+        let toast_cmd = shared.toast_cmd.clone();
+        let media_cmd = shared.media_cmd.clone();
 
         let installed = cx.text_system().all_font_names();
         let ui_font = pick_font(
@@ -750,7 +875,10 @@ impl IslandView {
             searching: false,
             focus: cx.focus_handle(),
             rx,
-            tx,
+            rx_ui,
+            ui_tx,
+            tx: shared.events,
+            is_primary,
             menu_open: false,
             devices: Vec::new(),
             last_update_check: 0.0,
@@ -873,7 +1001,8 @@ impl IslandView {
         }
 
         // The store installed a newer version beside this one (and is deleting this one): move over to it.
-        if now - self.last_update_check > 15.0 {
+        // Only the primary view does this — every view would race to hand over.
+        if self.is_primary && now - self.last_update_check > 15.0 {
             self.last_update_check = now;
             if let Some(exe) = win::update::installed_elsewhere() {
                 if self.settings.start_with_windows {
@@ -1066,7 +1195,8 @@ impl IslandView {
 
     fn drain(&mut self, now: f64, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let mut changed = false;
-        while let Ok(ev) = self.rx.try_recv() {
+        // The broadcast bus first, then this view's private events (menu choice, own-monitor cover).
+        while let Ok(ev) = self.rx.try_recv().or_else(|_| self.rx_ui.try_recv()) {
             changed = true;
             match ev {
                 Event::Clip(text) => {
@@ -1075,7 +1205,9 @@ impl IslandView {
                         .push(&text, unix_now(), self.settings.clipboard_max as usize)
                     {
                         self.prune_clip_images();
-                        self.save_history();
+                        if self.is_primary {
+                            self.save_history();
+                        }
                     }
                 }
                 Event::ClipImage(ci) => {
@@ -1091,7 +1223,7 @@ impl IslandView {
                         .entry(ci.hash)
                         .or_insert((ci.png.clone(), ci.thumb));
                     if res.is_some() {
-                        if self.settings.clipboard_persist {
+                        if self.settings.clipboard_persist && self.is_primary {
                             if let Some(dir) = clips_dir() {
                                 let _ = std::fs::create_dir_all(dir);
                             }
@@ -1100,7 +1232,9 @@ impl IslandView {
                             }
                         }
                         self.prune_clip_images();
-                        self.save_history();
+                        if self.is_primary {
+                            self.save_history();
+                        }
                     }
                     self.prune_imgs();
                 }
@@ -1133,7 +1267,7 @@ impl IslandView {
                         self.volume = level;
                         self.muted = muted;
                     }
-                    if external && !self.island.hidden_by_fullscreen() {
+                    if external && !self.island.hidden_by_fullscreen() && self.osd_here() {
                         let was_osd = self.osd_active(now);
                         self.osd_kind = Some(OsdKind::Volume { muted });
                         self.osd_until = now + 2.2;
@@ -1146,7 +1280,7 @@ impl IslandView {
                     }
                 }
                 Event::Brightness(level) => {
-                    if !self.island.hidden_by_fullscreen() {
+                    if !self.island.hidden_by_fullscreen() && self.osd_here() {
                         let was_osd = self.osd_active(now);
                         self.osd_kind = Some(OsdKind::Brightness);
                         self.osd_until = now + 2.2;
@@ -1266,16 +1400,28 @@ impl IslandView {
                     let stop = self
                         .autopause
                         .update(&sessions, self.settings.music_pause_others);
-                    if !stop.is_empty() {
+                    if !stop.is_empty() && self.is_primary {
                         let _ = self.media_cmd.send(Cmd::Pause(stop));
                     }
                 }
                 Event::OpenSettings => {
-                    self.island.select_tab(Tab::Settings);
-                    self.island.reveal_and_open();
-                    if let Some(h) = self.hwnd {
-                        win::window::force_topmost(h);
+                    if self.is_primary {
+                        self.island.select_tab(Tab::Settings);
+                        self.island.reveal_and_open();
+                        if let Some(h) = self.hwnd {
+                            win::window::force_topmost(h);
+                        }
                     }
+                }
+                Event::Settings(s) => {
+                    self.apply_settings(s, window, cx);
+                }
+                Event::HistoryPin { id, pinned } => {
+                    self.history.set_pinned(id, pinned);
+                }
+                Event::HistoryRemove { id } => {
+                    self.history.remove(id);
+                    self.prune_clip_images();
                 }
                 Event::Quit => {
                     cx.quit();
@@ -1458,6 +1604,13 @@ impl IslandView {
         )
     }
 
+    /// The OSD (volume/brightness) shows only on the monitor the pointer is on.
+    fn osd_here(&self) -> bool {
+        win::window::cursor()
+            .map(|(x, y)| self.monitor.contains(x as f32 / self.scale, y as f32 / self.scale))
+            .unwrap_or(true)
+    }
+
     fn osd_active(&self, now: f64) -> bool {
         now < self.osd_until
             && self.osd_kind.is_some()
@@ -1527,6 +1680,12 @@ impl IslandView {
             .filter(|e| self.clip_view == ClipView::All || e.pinned)
             .cloned()
             .collect()
+    }
+
+    /// A local history edit (pin/remove): save it and broadcast the same edit so every monitor's island agrees.
+    fn sync_history(&mut self, edit: Event) {
+        self.save_history();
+        self.tx.send(edit);
     }
 
     fn save_history(&self) {
@@ -1674,6 +1833,49 @@ impl IslandView {
         true
     }
 
+    /// Applies a settings snapshot to this view only (layout, tabs, anims). Used for the local edit
+    /// and for `Event::Settings` coming from another monitor's island.
+    fn apply_settings(&mut self, s: Settings, window: &mut Window, cx: &mut Context<Self>) {
+        let before = std::mem::replace(&mut self.settings, s.sanitized());
+        self.island.set_timing(timing(&self.settings));
+        let mut tabs = self.settings.tabs();
+        tabs.push(Tab::Settings);
+        self.island.set_available(&tabs);
+        self.filter = self.settings.music_app_filter();
+        if self.settings.music_blur != before.music_blur {
+            self.blur_anim.retarget(
+                self.now(),
+                if self.settings.music_blur { 1.0 } else { 0.0 },
+                Spring::new(14.0, 1.0),
+            );
+        }
+        if self.settings.backdrop != before.backdrop {
+            self.apply_backdrop(window, cx);
+        }
+        if self.settings.close_with_rustyfiles != before.close_with_rustyfiles {
+            self.owner = Self::owner_for(self.owner_pid, &self.settings);
+        }
+        if !self.settings.mini_on_change && before.mini_on_change {
+            self.mini_flash = 0.0;
+        }
+        if (self.settings.style, self.settings.size_percent, self.settings.pill_gap)
+            != (before.style, before.size_percent, before.pill_gap)
+        {
+            self.layout = geometry::layout(
+                self.settings.style,
+                self.settings.size_percent,
+                self.settings.pill_gap,
+                self.monitor,
+            );
+            self.region = [i32::MIN; 8];
+            self.pending_place = None;
+            self.place_window(cx);
+            let oh_to = (self.open_height_now() * self.layout.scale) as f64;
+            self.oh.retarget(self.now(), oh_to, Spring::OPEN);
+        }
+        cx.notify();
+    }
+
     fn edit(&mut self, window: &mut Window, cx: &mut Context<Self>, f: impl FnOnce(&mut Settings)) {
         let before = self.settings.clone();
         f(&mut self.settings);
@@ -1682,32 +1884,10 @@ impl IslandView {
         if self.settings.start_with_windows && !before.start_with_windows {
             win::startup::allow();
         }
-        let s = self.settings.clone();
-        self.island.set_timing(timing(&s));
-        let mut tabs = s.tabs();
-        tabs.push(Tab::Settings);
-        self.island.set_available(&tabs);
-        self.filter = s.music_app_filter();
-        if s.music_blur != before.music_blur {
-            self.blur_anim.retarget(
-                self.now(),
-                if s.music_blur { 1.0 } else { 0.0 },
-                Spring::new(14.0, 1.0),
-            );
+        if self.settings.start_with_windows != before.start_with_windows {
+            win::startup::set(self.settings.start_with_windows);
         }
-        if s.backdrop != before.backdrop {
-            self.apply_backdrop(window, cx);
-        }
-        if s.start_with_windows != before.start_with_windows {
-            win::startup::set(s.start_with_windows);
-        }
-        if s.close_with_rustyfiles != before.close_with_rustyfiles {
-            self.owner = Self::owner_for(self.owner_pid, &s);
-        }
-        if !s.mini_on_change && before.mini_on_change {
-            self.mini_flash = 0.0;
-        }
-        if s.clipboard_persist && !before.clipboard_persist {
+        if self.settings.clipboard_persist && !before.clipboard_persist {
             self.save_history();
             if let Some(dir) = clips_dir() {
                 let _ = std::fs::create_dir_all(dir);
@@ -1718,17 +1898,9 @@ impl IslandView {
                 }
             }
         }
-        if (s.style, s.size_percent, s.pill_gap)
-            != (before.style, before.size_percent, before.pill_gap)
-        {
-            self.layout = geometry::layout(s.style, s.size_percent, s.pill_gap, self.monitor);
-            self.region = [i32::MIN; 8];
-            self.pending_place = None;
-            self.place_window(cx);
-            let oh_to = (self.open_height_now() * self.layout.scale) as f64;
-            self.oh.retarget(self.now(), oh_to, Spring::OPEN);
-        }
-        cx.notify();
+        // The other monitors' islands apply the same settings.
+        self.tx.send(Event::Settings(self.settings.clone()));
+        self.apply_settings(self.settings.clone(), window, cx);
     }
 
     // ------------------------------------------------------------------ backdrop
@@ -3127,7 +3299,8 @@ impl IslandView {
                             ))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.history.toggle_pin(id);
-                                this.save_history();
+                                let pinned = this.history.get(id).map(|e| e.pinned).unwrap_or(false);
+                                this.sync_history(Event::HistoryPin { id, pinned });
                                 cx.stop_propagation();
                                 cx.notify();
                             })),
@@ -3140,7 +3313,7 @@ impl IslandView {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.history.remove(id);
                                 this.prune_clip_images();
-                                this.save_history();
+                                this.sync_history(Event::HistoryRemove { id });
                                 cx.stop_propagation();
                                 cx.notify();
                             })),
@@ -3380,7 +3553,8 @@ impl IslandView {
                             ))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.history.toggle_pin(id);
-                                this.save_history();
+                                let pinned = this.history.get(id).map(|e| e.pinned).unwrap_or(false);
+                                this.sync_history(Event::HistoryPin { id, pinned });
                                 cx.stop_propagation();
                                 cx.notify();
                             })),
@@ -3393,7 +3567,7 @@ impl IslandView {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.history.remove(id);
                                 this.prune_clip_images();
-                                this.save_history();
+                                this.sync_history(Event::HistoryRemove { id });
                                 cx.stop_propagation();
                                 cx.notify();
                             })),
@@ -3612,18 +3786,18 @@ impl IslandView {
             ))
             .child(self.toggle(
                 "t-monitor",
-                if s.monitor == Monitor::Primary {
-                    self.tr("Monitor: main")
-                } else {
-                    self.tr("Monitor: follows pointer")
+                match s.monitor {
+                    Monitor::Primary => self.tr("Monitor: main"),
+                    Monitor::FollowPointer => self.tr("Monitor: follows pointer"),
+                    Monitor::Every => self.tr("Monitor: every monitor"),
                 },
                 true,
                 cx,
                 |s| {
-                    s.monitor = if s.monitor == Monitor::Primary {
-                        Monitor::FollowPointer
-                    } else {
-                        Monitor::Primary
+                    s.monitor = match s.monitor {
+                        Monitor::Primary => Monitor::FollowPointer,
+                        Monitor::FollowPointer => Monitor::Every,
+                        Monitor::Every => Monitor::Primary,
                     }
                 },
             ));
@@ -4565,7 +4739,7 @@ impl IslandView {
             (0, String::new()),
             (3, self.tr("Exit").to_string()),
         ];
-        let tx = self.tx.clone();
+        let tx = self.ui_tx.clone();
         win::window::popup_menu(items, move |choice| {
             let _ = tx.send(Event::Menu(choice));
         });
