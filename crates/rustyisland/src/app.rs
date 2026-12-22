@@ -2232,8 +2232,8 @@ impl IslandView {
         // Widescreen art (video thumbnails are 16:9) gets a cinema card instead of a square crop.
         let cover_ar = row.cover.as_ref().map(|r| r.w as f32 / r.h.max(1) as f32).unwrap_or(1.0);
         let (rest_w, rest_h) = if cover_ar > 1.3 {
-            let ar = cover_ar.clamp(1.0, 2.4);
-            (base_sz * 0.72 * ar, base_sz * 0.72)
+            let ar = cover_ar.clamp(1.0, 2.0);
+            (base_sz * 0.9 * ar, base_sz * 0.9)
         } else {
             (base_sz, base_sz)
         };
