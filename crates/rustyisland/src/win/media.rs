@@ -30,8 +30,6 @@ pub struct Row {
     pub blur: Option<Arc<Raw>>,
     /// Dominant luminous RGB (`0xRRGGBB`) extracted from the cover for tinting the seekbar.
     pub accent: Option<u32>,
-    /// Top-left and top-right RGB colors of the blurred wash for seamless concave notch ears.
-    pub edge_colors: Option<(u32, u32)>,
     /// The player's own icon.
     pub icon: Option<Arc<Raw>>,
 }
@@ -54,6 +52,14 @@ pub enum Cmd {
     Refresh,
 }
 
+/// A cheap fingerprint of thumbnail bytes — only used to notice the art changed, never for security.
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
+}
+
 /// 100 ns units since 1601-01-01, the scale Windows' media timeline uses.
 fn now_ticks() -> i64 {
     let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() / 100).unwrap_or(0) as i64;
@@ -64,13 +70,16 @@ fn find(mgr: &Manager, app: &str) -> Option<Session> {
     mgr.GetSessions().ok()?.into_iter().find(|s| s.SourceAppUserModelId().map(|a| a.to_string()).as_deref() == Ok(app))
 }
 
-type Cover = (Option<Arc<Raw>>, Option<Arc<Raw>>, Option<u32>, Option<(u32, u32)>);
+type Cover = (Option<Arc<Raw>>, Option<Arc<Raw>>, Option<u32>);
 
-/// What the thread remembers between two reads: a cover is decoded once per song, an icon once per player.
+/// What the thread remembers between two reads: a cover is decoded once per song *image*, an icon once per
+/// player. The `u64` is a hash of the thumbnail bytes last decoded — providers can update the art under
+/// unchanged metadata (Zen/YouTube deliver it a beat after the title), so the bytes are re-read every poll
+/// and only a changed image costs a decode.
 #[derive(Default)]
 struct Cache {
     seen: HashMap<String, (bool, f64)>,
-    covers: HashMap<String, Cover>,
+    covers: HashMap<String, (u64, Cover)>,
     icons: HashMap<String, Option<Arc<Raw>>>,
     watched: Vec<(Session, i64, i64, i64)>,
 }
@@ -129,15 +138,19 @@ fn read(mgr: &Manager, clock: &Instant, cache: &mut Cache, wake: &mpsc::Sender<C
             }
         }
         let key = format!("{app}\u{1}{title}\u{1}{artist}");
-        if !cache.covers.get(&key).is_some_and(|c| c.0.is_some()) {
-            if cache.covers.len() > 8 {
-                cache.covers.clear();
+        let bytes = props.as_ref().and_then(|p| p.Thumbnail().ok()).and_then(|t| image::read_stream(&t));
+        let thumb_hash = bytes.as_deref().map(hash_bytes).unwrap_or(0);
+        let (cover, blur, accent) = match cache.covers.get(&key) {
+            Some((h, set)) if *h == thumb_hash => set.clone(),
+            _ => {
+                if cache.covers.len() > 8 {
+                    cache.covers.clear();
+                }
+                let set = bytes.as_deref().map(image::decode_cover).unwrap_or((None, None, None));
+                cache.covers.insert(key.clone(), (thumb_hash, set.clone()));
+                set
             }
-            let bytes = props.as_ref().and_then(|p| p.Thumbnail().ok()).and_then(|t| image::read_stream(&t));
-            let cover_set = bytes.as_deref().map(image::decode_cover).unwrap_or((None, None, None, None));
-            cache.covers.insert(key.clone(), cover_set);
-        }
-        let (cover, blur, accent, edge_colors) = cache.covers.get(&key).cloned().unwrap_or((None, None, None, None));
+        };
         let icon = cache.icons.entry(app.clone()).or_insert_with(|| super::appicon::for_app(&app)).clone();
         let playing = s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).map(|st| st == Status::Playing).unwrap_or(false);
         let (mut position, mut duration) = (0.0, 0.0);
@@ -164,7 +177,7 @@ fn read(mgr: &Manager, clock: &Instant, cache: &mut Cache, wake: &mpsc::Sender<C
         if entry.0 != playing {
             *entry = (playing, now);
         }
-        rows.push(Row { app, title, artist, playing, position, duration, since: entry.1, cover, blur, accent, edge_colors, icon });
+        rows.push(Row { app, title, artist, playing, position, duration, since: entry.1, cover, blur, accent, icon });
     }
     rows
 }

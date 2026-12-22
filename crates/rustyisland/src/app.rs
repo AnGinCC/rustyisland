@@ -45,7 +45,6 @@ use crate::win::{
 
 const ACCENT: u32 = 0xffa31a;
 const BADGE_FG: u32 = 0x1a1204;
-const KAPPA: f32 = 0.552_284_8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OsdKind {
@@ -67,18 +66,6 @@ fn pick_font(installed: &[String], candidates: &[&str], fallback: &str) -> Share
     SharedString::from(fallback.to_string())
 }
 
-fn blend_rgba(base: Rgba, rgb_hex: u32, t: f32) -> Rgba {
-    let t = t.clamp(0.0, 1.0);
-    let r = ((rgb_hex >> 16) & 0xff) as f32 / 255.0;
-    let g = ((rgb_hex >> 8) & 0xff) as f32 / 255.0;
-    let b = (rgb_hex & 0xff) as f32 / 255.0;
-    Rgba {
-        r: base.r + (r - base.r) * t,
-        g: base.g + (g - base.g) * t,
-        b: base.b + (b - base.b) * t,
-        a: base.a + (1.0 - base.a) * t,
-    }
-}
 
 /// Theme colors for dark and light modes.
 #[derive(Clone, Copy)]
@@ -2098,7 +2085,9 @@ impl IslandView {
 
     /// Blurred song cover wash covering the whole open island.
     /// Carries explicit corner radii because GPUI's `overflow_hidden` only clips rectangles.
-    fn music_backdrop(&self, top: f32, bottom: f32) -> Option<AnyElement> {
+    /// The blurred cover wash and its shade, filling whatever parent it is given — the silhouette-wide
+    /// background layer, so the art continues seamlessly into the notch ears.
+    fn music_wash(&self, alpha: f32) -> Option<AnyElement> {
         let row = self.current_row()?;
         let blur = self.pic(&row.blur)?;
         Some(
@@ -2107,30 +2096,14 @@ impl IslandView {
                 .top_0()
                 .left_0()
                 .size_full()
-                .rounded_tl(px(top))
-                .rounded_tr(px(top))
-                .rounded_bl(px(bottom))
-                .rounded_br(px(bottom))
-                .child(
-                    img(blur)
-                        .size_full()
-                        .object_fit(ObjectFit::Cover)
-                        .opacity(1.0)
-                        .rounded_tl(px(top))
-                        .rounded_tr(px(top))
-                        .rounded_bl(px(bottom))
-                        .rounded_br(px(bottom)),
-                )
+                .opacity(alpha)
+                .child(img(blur).size_full().object_fit(ObjectFit::Cover))
                 .child(
                     div()
                         .absolute()
                         .top_0()
                         .left_0()
                         .size_full()
-                        .rounded_tl(px(top))
-                        .rounded_tr(px(top))
-                        .rounded_bl(px(bottom))
-                        .rounded_br(px(bottom))
                         .bg(linear_gradient(
                             180.0,
                             linear_color_stop(rgba(0x00000038), 0.0),
@@ -2256,24 +2229,32 @@ impl IslandView {
         // Cover grow/brighten on play/pause + horizontal card flip on song change.
         let play_v = self.play_anim.value(now).clamp(0.0, 1.0) as f32;
         let base_sz = (54.0 + 8.0 * play_v) * k;
+        // Widescreen art (video thumbnails are 16:9) gets a cinema card instead of a square crop.
+        let cover_ar = row.cover.as_ref().map(|r| r.w as f32 / r.h.max(1) as f32).unwrap_or(1.0);
+        let (rest_w, rest_h) = if cover_ar > 1.3 {
+            let ar = cover_ar.clamp(1.0, 2.4);
+            (base_sz * 0.72 * ar, base_sz * 0.72)
+        } else {
+            (base_sz, base_sz)
+        };
         let flip_t = self.track_anim.value(now).clamp(0.0, 1.0) as f32;
         let (flip_img, flip_w, flip_shade) = if flip_t < 0.995 && (prev_cover.is_some() || self.skip_pending.is_some()) {
             if flip_t < 0.5 {
                 let f = flip_t * 2.0;
-                (prev_cover, base_sz * (1.0 - f).max(0.04), 0.38 * f)
+                (prev_cover, rest_w * (1.0 - f).max(0.04), 0.38 * f)
             } else {
                 let f = (flip_t - 0.5) * 2.0;
-                (cover.clone(), base_sz * f.max(0.04), 0.38 * (1.0 - f))
+                (cover.clone(), rest_w * f.max(0.04), 0.38 * (1.0 - f))
             }
         } else {
-            (cover.clone(), base_sz, 0.0)
+            (cover.clone(), rest_w, 0.0)
         };
         let dim_alpha = ((1.0 - play_v) * 0.28 + flip_shade).clamp(0.0, 0.72);
         let dim_hex_a = (dim_alpha * 255.0).round() as u32;
 
         let cover_card = div()
             .w(px(flip_w))
-            .h(px(base_sz))
+            .h(px(rest_h))
             .relative()
             .rounded(px(11.0 * k))
             .overflow_hidden()
@@ -2311,7 +2292,8 @@ impl IslandView {
 
         let cover_el = div()
             .id("cover")
-            .size(px(62.0 * k))
+            .w(px(rest_w + 6.0))
+            .h(px(rest_h + 6.0))
             .flex_none()
             .flex()
             .items_center()
@@ -4888,7 +4870,7 @@ impl IslandView {
 
 impl Render for IslandView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut root = div().size_full().relative();
+        let root = div().size_full().relative();
         let now = self.now();
         let scale = self.scale;
 
@@ -5000,11 +4982,6 @@ impl Render for IslandView {
             .w(px(r.w))
             .h(px(r.h))
             .font_family(self.ui_font.clone())
-            .bg(if has_music_blur && blur_alpha >= 0.99 {
-                rgba(0x0b0b0eff)
-            } else {
-                base_bg
-            })
             .rounded_tl(px(top))
             .rounded_tr(px(top))
             .rounded_bl(px(bottom))
@@ -5026,19 +5003,6 @@ impl Render for IslandView {
             }));
 
         if p > 0.5 {
-            if self.island.tab() == Tab::Music && blur_alpha > 0.005 {
-                if let Some(bg) = self.music_backdrop(top, bottom) {
-                    shape = shape.child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .size_full()
-                            .opacity(blur_alpha)
-                            .child(bg),
-                    );
-                }
-            }
             let body = self.body(now, has_music_blur, window, cx);
             shape = shape.child(
                 div()
@@ -5099,133 +5063,26 @@ impl Render for IslandView {
             }
         }
 
-        if ear > 0.5 && rt == 0 {
-            // On the player the ears carry the same blurred cover as the island body, so the shoulder
-            // curves read as a continuation of the backdrop. rf-glass can only draw one rounded
-            // rectangle, so it cannot reach these concave corners itself; GPUI paints them instead.
-            let ear_img = if self.island.tab() == Tab::Music && blur_alpha > 0.005 {
-                self.current_row().and_then(|row| self.pic(&row.blur))
-            } else {
-                None
-            };
-            let (ear_l_bg, ear_r_bg) = if self.island.tab() == Tab::Music && blur_alpha > 0.005 {
-                if let Some((lc, rc)) = self.current_row().and_then(|row| row.edge_colors) {
-                    (
-                        blend_rgba(base_bg, lc, blur_alpha),
-                        blend_rgba(base_bg, rc, blur_alpha),
-                    )
-                } else {
-                    (base_bg, base_bg)
-                }
-            } else {
-                (base_bg, base_bg)
-            };
-            // The same vertical shade the body puts over the cover wash.
-            let ear_shade = linear_gradient(
-                180.0,
-                linear_color_stop(rgba(0x00000038), 0.0),
-                linear_color_stop(rgba(0x000000cc), 1.0),
-            );
-            let ear_img_l = ear_img.clone();
-            let ear_img_r = ear_img.clone();
-            let ear_l = canvas(
-                |_, _, _| {},
-                move |b, _, window, _| {
-                    let ox = f32::from(b.origin.x);
-                    let oy = f32::from(b.origin.y);
-                    let e = f32::from(b.size.width);
-                    if let Some(img) = &ear_img_l {
-                        let _ = window.paint_image(b, b, Corners::default(), img.clone(), 0, false);
-                        // The quarter disk outside the silhouette keeps a subdued spill of the cover.
-                        let mut bb = PathBuilder::fill();
-                        bb.move_to(point(px(ox), px(oy)));
-                        bb.cubic_bezier_to(
-                            point(px(ox + e * KAPPA), px(oy)),
-                            point(px(ox + e), px(oy + e * (1.0 - KAPPA))),
-                            point(px(ox + e), px(oy + e)),
-                        );
-                        bb.line_to(point(px(ox), px(oy + e)));
-                        bb.close();
-                        if let Ok(bite) = bb.build() {
-                            window.paint_path(bite, ear_shade);
-                        }
-                    }
-                    let mut pb = PathBuilder::fill();
-                    pb.move_to(point(px(ox), px(oy)));
-                    pb.line_to(point(px(ox + e + 0.5), px(oy)));
-                    pb.line_to(point(px(ox + e + 0.5), px(oy + e)));
-                    pb.line_to(point(px(ox + e), px(oy + e)));
-                    pb.cubic_bezier_to(
-                        point(px(ox), px(oy)),
-                        point(px(ox + e), px(oy + e * (1.0 - KAPPA))),
-                        point(px(ox + e * KAPPA), px(oy)),
-                    );
-                    pb.close();
-                    if let Ok(path) = pb.build() {
-                        if ear_img_l.is_some() {
-                            window.paint_path(path, ear_shade);
-                        } else {
-                            window.paint_path(path, ear_l_bg);
-                        }
-                    }
-                },
-            )
+        // One background for the whole silhouette — body, ears and corner tabs alike — so the theme
+        // tint and the music wash can never seam between separately painted pieces. The window region
+        // already clips this layer to the exact shape, bites included.
+        let ear_pad = if ear > 0.5 && rt == 0 { ear } else { 0.0 };
+        let mut bg = div()
             .absolute()
-            .left(px(r.x - ear))
+            .left(px(r.x - ear_pad))
             .top(px(r.y))
-            .w(px(ear))
-            .h(px(ear));
-
-            let ear_r = canvas(
-                |_, _, _| {},
-                move |b, _, window, _| {
-                    let ox = f32::from(b.origin.x);
-                    let oy = f32::from(b.origin.y);
-                    let e = f32::from(b.size.width);
-                    if let Some(img) = &ear_img_r {
-                        let _ = window.paint_image(b, b, Corners::default(), img.clone(), 0, false);
-                        let mut bb = PathBuilder::fill();
-                        bb.move_to(point(px(ox + e), px(oy)));
-                        bb.cubic_bezier_to(
-                            point(px(ox + e * (1.0 - KAPPA)), px(oy)),
-                            point(px(ox), px(oy + e * (1.0 - KAPPA))),
-                            point(px(ox), px(oy + e)),
-                        );
-                        bb.line_to(point(px(ox + e), px(oy + e)));
-                        bb.close();
-                        if let Ok(bite) = bb.build() {
-                            window.paint_path(bite, ear_shade);
-                        }
-                    }
-                    let mut pb = PathBuilder::fill();
-                    pb.move_to(point(px(ox - 0.5), px(oy)));
-                    pb.line_to(point(px(ox + e), px(oy)));
-                    pb.cubic_bezier_to(
-                        point(px(ox), px(oy + e)),
-                        point(px(ox + e * (1.0 - KAPPA)), px(oy)),
-                        point(px(ox), px(oy + e * (1.0 - KAPPA))),
-                    );
-                    pb.line_to(point(px(ox - 0.5), px(oy + e)));
-                    pb.close();
-                    if let Ok(path) = pb.build() {
-                        if ear_img_r.is_some() {
-                            window.paint_path(path, ear_shade);
-                        } else {
-                            window.paint_path(path, ear_r_bg);
-                        }
-                    }
-                },
-            )
-            .absolute()
-            .left(px(r.right()))
-            .top(px(r.y))
-            .w(px(ear))
-            .h(px(ear));
-
-            root = root.child(ear_l).child(ear_r).child(shape);
-        } else {
-            root = root.child(shape);
+            .w(px(r.w + ear_pad * 2.0))
+            .h(px(r.h))
+            .bg(if has_music_blur && blur_alpha >= 0.99 {
+                rgba(0x0b0b0eff)
+            } else {
+                base_bg
+            });
+        if p > 0.5 && self.island.tab() == Tab::Music && blur_alpha > 0.005 {
+            if let Some(wash) = self.music_wash(blur_alpha) {
+                bg = bg.child(wash);
+            }
         }
-        root
+        root.child(bg).child(shape)
     }
 }

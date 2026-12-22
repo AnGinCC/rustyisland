@@ -46,10 +46,10 @@ pub fn decode(bytes: &[u8], max: u32) -> Option<Arc<Raw>> {
 }
 
 /// Decodes album artwork once to produce the cover (<= 256 px), soft blur wash (64 px),
-/// luminous seekbar accent RGB, and top-left/top-right ear blend colors.
-pub fn decode_cover(bytes: &[u8]) -> (Option<Arc<Raw>>, Option<Arc<Raw>>, Option<u32>, Option<(u32, u32)>) {
+/// and luminous seekbar accent RGB.
+pub fn decode_cover(bytes: &[u8]) -> (Option<Arc<Raw>>, Option<Arc<Raw>>, Option<u32>) {
     let Ok(img) = image::load_from_memory(bytes) else {
-        return (None, None, None, None);
+        return (None, None, None);
     };
     let base = if img.width() > 256 || img.height() > 256 { img.thumbnail(256, 256) } else { img };
     let small64 = base.thumbnail(64, 64).to_rgba8();
@@ -58,14 +58,8 @@ pub fn decode_cover(bytes: &[u8]) -> (Option<Arc<Raw>>, Option<Arc<Raw>>, Option
     let small32 = base.thumbnail(32, 32).to_rgba8();
     let (w, h) = small32.dimensions();
     let accent = island_core::color::accent_from_rgba(w, h, small32.as_raw());
-    let edges = edge_colors(&blur);
     let cover = Arc::new(to_raw(base));
-    (Some(cover), Some(blur), accent, edges)
-}
-
-/// Top-left and top-right RGB colors of a blurred cover `Raw` for seamless concave notch ears.
-pub fn edge_colors(blur: &Raw) -> Option<(u32, u32)> {
-    island_core::color::top_edge_colors_bgra(blur.w, blur.h, &blur.bgra)
+    (Some(cover), Some(blur), accent)
 }
 
 /// True when an icon image has non-empty dimensions and at least one visible pixel.

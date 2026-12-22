@@ -141,39 +141,6 @@ pub fn accent_from_rgba(w: u32, h: u32, rgba: &[u8]) -> Option<u32> {
     Some(pack_rgb(r, g, b))
 }
 
-/// Samples the top-left and top-right 4x4 corners of a blurred BGRA cover wash,
-/// pre-blended with `music_backdrop`'s top dark scrim (`0x00000038`, alpha 56/255),
-/// so concave notch ears continue the album backdrop seamlessly.
-pub fn top_edge_colors_bgra(w: u32, h: u32, bgra: &[u8]) -> Option<(u32, u32)> {
-    if w == 0 || h == 0 || bgra.len() < (w as usize).saturating_mul(h as usize).saturating_mul(4) {
-        return None;
-    }
-    let sw = w.min(4);
-    let sh = h.min(4);
-    let sample = |x0: u32| -> u32 {
-        let mut sr = 0.0f32;
-        let mut sg = 0.0f32;
-        let mut sb = 0.0f32;
-        let mut count = 0.0f32;
-        for y in 0..sh {
-            for x in x0..(x0 + sw) {
-                let off = ((y * w + x) as usize) * 4;
-                sb += bgra[off] as f32;
-                sg += bgra[off + 1] as f32;
-                sr += bgra[off + 2] as f32;
-                count += 1.0;
-            }
-        }
-        // Match linear_gradient top stop `rgba(0x00000038)` -> multiply by (1 - 56/255).
-        let scrim = 1.0 - (56.0 / 255.0);
-        let r = ((sr / count) * scrim).round().clamp(0.0, 255.0) as u8;
-        let g = ((sg / count) * scrim).round().clamp(0.0, 255.0) as u8;
-        let b = ((sb / count) * scrim).round().clamp(0.0, 255.0) as u8;
-        pack_rgb(r, g, b)
-    };
-    Some((sample(0), sample(w - sw)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,23 +204,4 @@ mod tests {
         assert!(g > b, "#{beige:06x}");
     }
 
-    #[test]
-    fn top_edge_colors_sample_left_and_right_bgra_corners_with_scrim() {
-        // 8x4 BGRA: left half bright red (0, 0, 255), right half bright blue (255, 0, 0).
-        let mut bgra = Vec::with_capacity(8 * 4 * 4);
-        for _y in 0..4 {
-            for x in 0..8 {
-                if x < 4 {
-                    bgra.extend_from_slice(&[0, 0, 255, 255]);
-                } else {
-                    bgra.extend_from_slice(&[255, 0, 0, 255]);
-                }
-            }
-        }
-        let (left, right) = top_edge_colors_bgra(8, 4, &bgra).unwrap();
-        assert_eq!((left >> 16) & 0xff, 199);
-        assert_eq!(left & 0xff, 0);
-        assert_eq!((right >> 16) & 0xff, 0);
-        assert_eq!(right & 0xff, 199);
-    }
 }
