@@ -1448,7 +1448,8 @@ impl IslandView {
                     }
                 }
                 Event::Settings(s) => {
-                    self.apply_settings(s, window, cx);
+                    let before = self.settings.clone();
+                    self.apply_settings(s, before, window, cx);
                 }
                 Event::HistoryPin { id, pinned } => {
                     self.history.set_pinned(id, pinned);
@@ -1868,9 +1869,11 @@ impl IslandView {
     }
 
     /// Applies a settings snapshot to this view only (layout, tabs, anims). Used for the local edit
-    /// and for `Event::Settings` coming from another monitor's island.
-    fn apply_settings(&mut self, s: Settings, window: &mut Window, cx: &mut Context<Self>) {
-        let before = std::mem::replace(&mut self.settings, s.sanitized());
+    /// `before` is the settings this view had until now — `edit` passes its pre-edit clone, an
+    /// `Event::Settings` from another monitor passes the current ones — so the diff branches below
+    /// fire for the view that made the change too, not only for the other monitors.
+    fn apply_settings(&mut self, s: Settings, before: Settings, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings = s.sanitized();
         self.island.set_timing(timing(&self.settings));
         let mut tabs = self.settings.tabs();
         tabs.push(Tab::Settings);
@@ -1934,7 +1937,7 @@ impl IslandView {
         }
         // The other monitors' islands apply the same settings.
         self.tx.send(Event::Settings(self.settings.clone()));
-        self.apply_settings(self.settings.clone(), window, cx);
+        self.apply_settings(self.settings.clone(), before, window, cx);
     }
 
     // ------------------------------------------------------------------ backdrop
