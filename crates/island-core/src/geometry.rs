@@ -132,10 +132,27 @@ pub fn open_height(tab: crate::state::Tab, items: usize) -> f32 {
         Tab::Timer => 206.0,
         Tab::Notifications => (bar + 12.0 + 64.0 * items.clamp(1, 5) as f32).clamp(136.0, OPEN_SIZE.1),
         Tab::Clipboard => (bar + 12.0 + 36.0 + 38.0 * items.clamp(1, 8) as f32).clamp(168.0, OPEN_SIZE.1),
-        // cards of battery levels, three to a row
-        Tab::Devices => (bar + 20.0 + 100.0 * items.div_ceil(3).clamp(1, 3) as f32).clamp(168.0, OPEN_SIZE.1),
+        // cards of battery levels, four to a row
+        Tab::Devices => (bar + 20.0 + 100.0 * items.div_ceil(4).clamp(1, 3) as f32).clamp(168.0, OPEN_SIZE.1),
         Tab::Settings => OPEN_SIZE.1,
     }
+}
+
+/// The open calendar is as tall as what it shows: tabs, header, the week strip or the month's `weeks`, then the chosen
+/// day's events (each `true` when it has a place, which makes its row taller). `None` when no calendar is connected.
+pub fn calendar_height(weeks: Option<usize>, events: Option<&[bool]>) -> f32 {
+    const AROUND: f32 = 52.0 + 22.0 + 7.0 + 7.0 + 4.0;
+    let days = weeks.map_or(52.0, |w| 14.0 + 19.0 * w as f32);
+    let agenda = match events {
+        None => 66.0,
+        Some([]) => 46.0,
+        Some(list) => {
+            let rows: f32 = list.iter().take(3).map(|&place| if place { 48.0 } else { 36.0 }).sum();
+            let gaps = 5.0 * (list.len().min(3) - 1) as f32;
+            rows + gaps + if list.len() > 3 { 21.0 } else { 0.0 }
+        }
+    };
+    (AROUND + days + agenda).clamp(168.0, OPEN_SIZE.1)
 }
 
 /// The shape for animation progress `p` between closed (0) and open (1); a peek is blended in by `peek` (0..=1) on top of closed.
@@ -321,5 +338,9 @@ mod tests {
         }
         assert!(open_height(crate::state::Tab::Calendar, 0) > open_height(crate::state::Tab::Music, 1));
         assert!(open_height(crate::state::Tab::Timer, 0) <= OPEN_SIZE.1);
+        let one = calendar_height(None, Some(&[false]));
+        assert!(one < calendar_height(None, Some(&[false, false])), "one event leaves no room for a second");
+        assert!(one < calendar_height(Some(5), Some(&[false])));
+        assert_eq!(calendar_height(Some(6), Some(&[true; 5])), OPEN_SIZE.1);
     }
 }

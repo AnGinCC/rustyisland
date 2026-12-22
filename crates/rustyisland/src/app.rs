@@ -1001,8 +1001,7 @@ impl IslandView {
                 changed = true;
             }
         }
-        let oh_to = (geometry::open_height(self.island.tab(), self.rows_in_tab())
-            * self.layout.scale) as f64;
+        let oh_to = (self.open_height_now() * self.layout.scale) as f64;
         if (self.oh.target() - oh_to).abs() > 0.5 {
             self.oh.retarget(now, oh_to, Spring::OPEN);
             changed = true;
@@ -1468,9 +1467,19 @@ impl IslandView {
             Tab::Notifications => self.feed.len(),
             Tab::Devices => self.devices.len(),
             Tab::Clipboard => self.clip_entries().len(),
-            Tab::Calendar if self.cal_month => 2,
             _ => 1,
         }
+    }
+
+    fn open_height_now(&self) -> f32 {
+        if self.island.tab() != Tab::Calendar {
+            return geometry::open_height(self.island.tab(), self.rows_in_tab());
+        }
+        let selected = self.cal_selected.unwrap_or(self.sysinfo.cal_date);
+        let weeks = self.cal_month.then(|| calendar::month_grid(selected, self.sysinfo.first_dow).len());
+        let events: Vec<bool> =
+            self.cal_events.iter().filter(|e| e.day == selected).map(|e| !e.location.is_empty()).collect();
+        geometry::calendar_height(weeks, self.cal_has_feeds.then_some(events.as_slice()))
     }
 
     fn clip_entries(&self) -> Vec<island_core::clipboard::Entry> {
@@ -1656,8 +1665,7 @@ impl IslandView {
             self.region = [i32::MIN; 8];
             self.pending_place = None;
             self.place_window(cx);
-            let oh_to = (geometry::open_height(self.island.tab(), self.rows_in_tab())
-                * self.layout.scale) as f64;
+            let oh_to = (self.open_height_now() * self.layout.scale) as f64;
             self.oh.retarget(self.now(), oh_to, Spring::OPEN);
         }
         cx.notify();
@@ -3967,7 +3975,7 @@ impl IslandView {
                 )
                 .into_any_element();
         }
-        let cards = list.into_iter().take(9).map(|(name, icon, percent, charging)| {
+        let cards = list.into_iter().take(12).map(|(name, icon, percent, charging)| {
             let level = if charging {
                 0x34c759
             } else if percent <= 15 {
@@ -3978,9 +3986,9 @@ impl IslandView {
                 0x34c759
             };
             div()
-                .w(relative(0.318))
+                .w(relative(0.232))
                 .h(px(92.0 * k))
-                .p(px(10.0 * k))
+                .p(px(8.0 * k))
                 .rounded(px(14.0 * k))
                 .bg(rgba(p.card))
                 .flex()
@@ -4091,7 +4099,7 @@ impl IslandView {
                         |t, _, cx| {
                             t.cal_month = !t.cal_month;
                             let now = t.now();
-                            let oh = (geometry::open_height(Tab::Calendar, t.rows_in_tab()) * t.layout.scale) as f64;
+                            let oh = (t.open_height_now() * t.layout.scale) as f64;
                             t.oh.retarget(now, oh, Spring::OPEN);
                             cx.notify();
                         },

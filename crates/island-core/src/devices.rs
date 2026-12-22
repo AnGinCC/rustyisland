@@ -59,15 +59,30 @@ pub fn kind_of(name: &str) -> Kind {
     }
 }
 
-/// One entry per device, in name order; levels above 100 are not real.
-pub fn collect(found: impl IntoIterator<Item = (String, u8)>) -> Vec<Device> {
+/// What Windows says about one of a device's entries.
+#[derive(Clone, Debug)]
+pub struct Reading {
+    pub name: String,
+    pub battery: Option<u8>,
+    pub connected: Option<bool>,
+}
+
+/// One entry per device, in name order; levels above 100 are not real. A device's entries each tell part of the story
+/// (one has the level, another knows it is connected), so it counts as gone only when none says it is there and one
+/// says it is not.
+pub fn collect(found: impl IntoIterator<Item = Reading>) -> Vec<Device> {
+    let all: Vec<Reading> = found.into_iter().map(|r| Reading { name: clean_name(&r.name), ..r }).collect();
     let mut out: Vec<Device> = Vec::new();
-    for (name, percent) in found {
-        let name = clean_name(&name);
-        if name.is_empty() || percent > 100 || out.iter().any(|d| d.name.eq_ignore_ascii_case(&name)) {
+    for r in &all {
+        let Some(percent) = r.battery.filter(|p| *p <= 100) else { continue };
+        if r.name.is_empty() || out.iter().any(|d| d.name.eq_ignore_ascii_case(&r.name)) {
             continue;
         }
-        out.push(Device { kind: kind_of(&name), name, percent });
+        let same = || all.iter().filter(|o| o.name.eq_ignore_ascii_case(&r.name));
+        let gone = same().any(|o| o.connected == Some(false)) && !same().any(|o| o.connected == Some(true));
+        if !gone {
+            out.push(Device { kind: kind_of(&r.name), name: r.name.clone(), percent });
+        }
     }
     out.sort_by_key(|d| d.name.to_lowercase());
     out
@@ -79,7 +94,14 @@ mod tests {
 
     #[test]
     fn a_headset_listed_per_service_is_one_device() {
-        let d = collect([("WH-1000XM4 Hands-Free AG".to_string(), 80), ("WH-1000XM4".to_string(), 80), ("x".to_string(), 255)]);
+        let r = |name: &str, battery, connected| Reading { name: name.into(), battery, connected };
+        // the level sits on an entry that says "not connected"; the device's own entry says it is
+        let d = collect([
+            r("WH-1000XM4 Hands-Free AG", Some(80), Some(false)),
+            r("WH-1000XM4", None, Some(true)),
+            r("Old Mouse", Some(40), Some(false)),
+            r("x", Some(255), None),
+        ]);
         assert_eq!(d.len(), 1);
         assert_eq!((d[0].name.as_str(), d[0].kind), ("WH-1000XM4", Kind::Headphones));
     }
