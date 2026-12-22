@@ -82,6 +82,8 @@ struct Pal {
     chip_on_text: u32,
     chip_off_bg: u32,
     toggle_border: u32,
+    /// Large text that says a countdown is over: the accent, darkened where the accent is too pale to read.
+    done: u32,
 }
 
 fn palette(dark: bool) -> Pal {
@@ -101,6 +103,7 @@ fn palette(dark: bool) -> Pal {
             chip_on_text: 0x111114,
             chip_off_bg: 0xffffff16,
             toggle_border: 0xffffff60,
+            done: ACCENT,
         }
     } else {
         Pal {
@@ -118,6 +121,7 @@ fn palette(dark: bool) -> Pal {
             chip_on_text: 0xf2f2f5,
             chip_off_bg: 0x0000000f,
             toggle_border: 0x00000050,
+            done: 0xa35c00,
         }
     }
 }
@@ -5024,7 +5028,7 @@ impl IslandView {
             TimerPhase::Paused => self.tr("Paused"),
             TimerPhase::Finished => self.tr("Time's up!"),
         };
-        let time_color = if phase == TimerPhase::Finished { ACCENT } else { p.text };
+        let time_color = if phase == TimerPhase::Finished { p.done } else { p.text };
 
         let controls = div()
             .flex()
