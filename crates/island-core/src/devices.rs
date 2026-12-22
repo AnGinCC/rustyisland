@@ -44,7 +44,7 @@ pub fn kind_of(name: &str) -> Kind {
         Kind::Mouse
     } else if has(&["keyboard", "mx keys", "keychron", "keys-to-go"]) {
         Kind::Keyboard
-    } else if has(&["headphone", "headset", "earbud", "buds", "airpods", "wh-", "wf-", "earphone"]) {
+    } else if has(&["headphone", "headset", "fokus", "earbud", "buds", "airpods", "wh-", "wf-", "earphone"]) {
         Kind::Headphones
     } else if has(&["speaker", "soundcore", "boombox", "jbl flip", "jbl charge"]) {
         Kind::Speaker
@@ -104,6 +104,18 @@ mod tests {
         ]);
         assert_eq!(d.len(), 1);
         assert_eq!((d[0].name.as_str(), d[0].kind), ("WH-1000XM4", Kind::Headphones));
+    }
+
+    #[test]
+    fn a_headset_as_windows_reports_it() {
+        let r = |name: &str, battery, connected| Reading { name: name.into(), battery, connected };
+        let d = collect([
+            r("Noble FoKus Artemis Avrcp Transport", None, Some(false)),
+            r("Noble FoKus Artemis", None, Some(true)),
+            r("Noble FoKus Artemis Hands-Free AG", Some(82), Some(false)),
+        ]);
+        assert_eq!((d.len(), d[0].name.as_str(), d[0].percent), (1, "Noble FoKus Artemis", 82));
+        assert_eq!(d[0].kind, Kind::Headphones);
     }
 
     #[test]
