@@ -11,7 +11,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -544,6 +544,20 @@ enum ClipView {
     Snippets,
 }
 
+/// A running focus session holds notification pop-ups on every monitor's island, not only the one it was started on.
+/// The session's view renews the hold on each poll, so the hold lapses by itself if that view goes away.
+static POPUP_HOLD_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+const POPUP_HOLD_MS: u64 = 1000;
+
+fn hold_clock_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+fn popups_held() -> bool {
+    hold_clock_ms() < POPUP_HOLD_UNTIL_MS.load(Ordering::Relaxed)
+}
+
 /// What every island view shares: the broadcast event bus and the worker command channels.
 /// One view exists per monitor in "every monitor" mode; the watchers themselves run once.
 #[derive(Clone)]
@@ -973,6 +987,9 @@ impl IslandView {
             self.set_monitor(m, ws, cx);
         }
 
+        if self.focus_timer.phase() == TimerPhase::Running {
+            POPUP_HOLD_UNTIL_MS.fetch_max(hold_clock_ms() + POPUP_HOLD_MS, Ordering::Relaxed);
+        }
         let mut changed = self.drain(now, window, cx);
         if self.place_window(cx) {
             self.region = [i32::MIN; 8];
@@ -1292,7 +1309,7 @@ impl IslandView {
                         self.toast_icons.retain(|k, _| live_ids.contains(k));
                         self.prune_imgs();
                         // A running focus session holds the pop-up; the notification is still listed in its tab.
-                        if peek && self.focus_timer.phase() != TimerPhase::Running {
+                        if peek && !popups_held() {
                             self.island.notification(now);
                             if self.island.hidden() {
                                 if let Some(h) = self.hwnd {
@@ -5208,7 +5225,7 @@ impl IslandView {
                     .text_color(rgb(ACCENT))
                     .child(self.tr("Dismiss")),
             )
-            .on_click(cx.listener(|this, _, _, cx| {
+            .on_click(cx.listener(|this, _, window, cx| {
                 let view = if this.focus_done {
                     this.focus_timer.dismiss();
                     TimerView::Focus
@@ -5216,8 +5233,7 @@ impl IslandView {
                     this.timer.dismiss();
                     TimerView::Timer
                 };
-                this.settings.timer_view = view;
-                save_settings(&this.settings);
+                this.edit(window, cx, |s| s.timer_view = view);
                 this.timer_done_until = 0.0;
                 this.island.select_tab(Tab::Timer);
                 this.island.click(this.now());
