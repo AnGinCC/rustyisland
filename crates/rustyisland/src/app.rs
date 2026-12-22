@@ -1246,7 +1246,8 @@ impl IslandView {
                     cx.notify();
                 }
             }
-            Cmd::Next(_) | Cmd::Previous(_) => {
+            // Previous often just restarts the song, so only Next starts the text leaving before the player answers.
+            Cmd::Next(_) => {
                 if !self.change.is_some_and(|c| c.waiting()) {
                     if let Some(before) = self.track_text() {
                         self.leaving = before;
