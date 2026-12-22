@@ -11,7 +11,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -34,7 +34,7 @@ use island_core::notifications::{Feed, ago};
 use island_core::settings::{Backdrop, ClipLayout, FilterMode, IdleNotch, Monitor, Settings, Style, TimerView};
 use island_core::stopwatch::{self, Stopwatch};
 use island_core::state::{Island, Mode, Tab, Timing};
-use island_core::timer::{PRESETS_SECS, Timer, TimerPhase};
+use island_core::timer::{FOCUS_PRESETS_SECS, PRESETS_SECS, Timer, TimerPhase};
 use island_core::track_change::{self, TrackChange};
 use windows::Win32::Foundation::HWND;
 
@@ -82,6 +82,8 @@ struct Pal {
     chip_on_text: u32,
     chip_off_bg: u32,
     toggle_border: u32,
+    /// Large text that says a countdown is over: the accent, darkened where the accent is too pale to read.
+    done: u32,
 }
 
 fn palette(dark: bool) -> Pal {
@@ -101,6 +103,7 @@ fn palette(dark: bool) -> Pal {
             chip_on_text: 0x111114,
             chip_off_bg: 0xffffff16,
             toggle_border: 0xffffff60,
+            done: ACCENT,
         }
     } else {
         Pal {
@@ -118,6 +121,7 @@ fn palette(dark: bool) -> Pal {
             chip_on_text: 0xf2f2f5,
             chip_off_bg: 0x0000000f,
             toggle_border: 0x00000050,
+            done: 0xa35c00,
         }
     }
 }
@@ -548,6 +552,20 @@ enum ClipView {
     Snippets,
 }
 
+/// A running focus session holds notification pop-ups on every monitor's island, not only the one it was started on.
+/// The session's view renews the hold on each poll, so the hold lapses by itself if that view goes away.
+static POPUP_HOLD_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+const POPUP_HOLD_MS: u64 = 1000;
+
+fn hold_clock_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+fn popups_held() -> bool {
+    hold_clock_ms() < POPUP_HOLD_UNTIL_MS.load(Ordering::Relaxed)
+}
+
 /// What every island view shares: the broadcast event bus and the worker command channels.
 /// One view exists per monitor in "every monitor" mode; the watchers themselves run once.
 #[derive(Clone)]
@@ -662,6 +680,10 @@ struct IslandView {
     /// Countdown timer state machine.
     timer: Timer,
     timer_done_until: f64,
+    /// The Focus view's countdown, apart from the Timer view's so both can run.
+    focus_timer: Timer,
+    /// Whether the "done" banner is for the focus session rather than the timer.
+    focus_done: bool,
     /// Stopwatch of the Timer tab's Stopwatch view.
     stopwatch: Stopwatch,
     last_sw_tick: f64,
@@ -939,6 +961,8 @@ impl IslandView {
             sysinfo,
             timer: Timer::new(),
             timer_done_until: 0.0,
+            focus_timer: Timer::focus(),
+            focus_done: false,
             stopwatch: Stopwatch::new(),
             last_sw_tick: 0.0,
             osd_kind: None,
@@ -971,16 +995,22 @@ impl IslandView {
             self.set_monitor(m, ws, cx);
         }
 
+        if self.focus_timer.phase() == TimerPhase::Running {
+            POPUP_HOLD_UNTIL_MS.fetch_max(hold_clock_ms() + POPUP_HOLD_MS, Ordering::Relaxed);
+        }
         let mut changed = self.drain(now, window, cx);
         if self.place_window(cx) {
             self.region = [i32::MIN; 8];
             changed = true;
         }
 
-        if self.timer.tick(now) {
+        let timer_done = self.timer.tick(now);
+        let focus_done = self.focus_timer.tick(now);
+        if timer_done || focus_done {
             win::sysinfo::chime();
             if !self.island.hidden_by_fullscreen() {
                 self.timer_done_until = now + 6.0;
+                self.focus_done = focus_done;
             }
             changed = true;
         }
@@ -993,7 +1023,7 @@ impl IslandView {
             self.last_sw_tick = now;
             changed = true;
         }
-        if self.timer.phase() == TimerPhase::Running && now - self.last_timer_tick >= 0.25 {
+        if self.countdown().is_some() && now - self.last_timer_tick >= 0.25 {
             self.last_timer_tick = now;
             changed = true;
         }
@@ -1286,7 +1316,8 @@ impl IslandView {
                         let live_ids: HashSet<u32> = self.feed.items().map(|x| x.id).collect();
                         self.toast_icons.retain(|k, _| live_ids.contains(k));
                         self.prune_imgs();
-                        if peek {
+                        // A running focus session holds the pop-up; the notification is still listed in its tab.
+                        if peek && !popups_held() {
                             self.island.notification(now);
                             if self.island.hidden() {
                                 if let Some(h) = self.hwnd {
@@ -1691,8 +1722,13 @@ impl IslandView {
         }
         self.music_mini_active(now)
             || now < self.timer_done_until
-            || self.timer.phase() == TimerPhase::Running
+            || self.countdown().is_some()
             || self.upcoming_event().is_some()
+    }
+
+    /// The running countdown the closed notch shows: the focus session first, else the timer.
+    fn countdown(&self) -> Option<&Timer> {
+        [&self.focus_timer, &self.timer].into_iter().find(|t| t.phase() == TimerPhase::Running)
     }
 
     fn rows_in_tab(&self) -> usize {
@@ -1753,7 +1789,7 @@ impl IslandView {
         }
         let target_mini = if !self.music_mini_active(now)
             && now >= self.timer_done_until
-            && self.timer.phase() == TimerPhase::Running
+            && self.countdown().is_some()
         {
             let k = l.scale;
             let mw = (geometry::TIMER_MINI_SIZE.0 * k).round();
@@ -4655,6 +4691,7 @@ impl IslandView {
             ("tv-clock", self.tr("Clock"), TimerView::Clock),
             ("tv-timer", self.tr("Timer"), TimerView::Timer),
             ("tv-stopwatch", self.tr("Stopwatch"), TimerView::Stopwatch),
+            ("tv-focus", self.tr("Focus"), TimerView::Focus),
         ] {
             switch = switch.child(self.chip_c(id, label, view == v, cx, move |t, w, cx| t.edit(w, cx, |s| s.timer_view = v)));
         }
@@ -4662,6 +4699,7 @@ impl IslandView {
             TimerView::Timer => self.timer_countdown(now, cx).into_any_element(),
             TimerView::Stopwatch => self.stopwatch_view(now, cx).into_any_element(),
             TimerView::Clock => self.clock_view().into_any_element(),
+            TimerView::Focus => self.focus_view(now, cx).into_any_element(),
         };
         div().flex_1().min_h(px(0.0)).flex().flex_col().gap(px(8.0 * k)).child(switch).child(content)
     }
@@ -4984,6 +5022,128 @@ impl IslandView {
             .child(chips)
     }
 
+    /// One focus session: pick a length, start, and work until the chime. No breaks or rounds.
+    fn focus_view(&self, now: f64, cx: &mut Context<Self>) -> impl IntoElement {
+        let k = self.layout.scale;
+        let p = self.pal;
+        let phase = self.focus_timer.phase();
+        let running = phase == TimerPhase::Running;
+        let idle = matches!(phase, TimerPhase::Idle | TimerPhase::Finished);
+        let status = match phase {
+            TimerPhase::Idle => self.tr("Ready"),
+            TimerPhase::Running => self.tr("Notification pop-ups held"),
+            TimerPhase::Paused => self.tr("Paused"),
+            TimerPhase::Finished => self.tr("Time's up!"),
+        };
+        let time_color = if phase == TimerPhase::Finished { p.done } else { p.text };
+
+        let controls = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(7.0 * k))
+            .child(
+                div()
+                    .id("focus-toggle")
+                    .size(px(38.0 * k))
+                    .rounded_xl()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .bg(if running { rgba(p.card) } else { rgba((ACCENT << 8) | 0xff) })
+                    .child(Self::transport_glyph(if running { 2 } else { 1 }, 17.0 * k, if running { p.text } else { BADGE_FG }))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let now = this.now();
+                        this.focus_timer.toggle(now);
+                        this.timer_done_until = 0.0;
+                        cx.stop_propagation();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .id("focus-reset")
+                    .size(px(34.0 * k))
+                    .rounded_xl()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .bg(rgba(p.card))
+                    .hover(move |s| s.bg(rgba(p.hover)))
+                    .child(Self::icon(IconName::RotateCcw.path(), 15.0 * k, p.dim))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.focus_timer.reset();
+                        this.timer_done_until = 0.0;
+                        cx.stop_propagation();
+                        cx.notify();
+                    })),
+            );
+
+        let main_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .font_family(self.mono_font.clone())
+                            .font_weight(FontWeight::BOLD)
+                            .text_size(px(32.0 * k))
+                            .text_color(rgb(time_color))
+                            .child(island_core::timer::format_countdown(self.focus_timer.remaining(now), running)),
+                    )
+                    .child(div().text_size(px(11.0 * k)).text_color(rgb(p.dim)).child(status)),
+            )
+            .child(controls);
+
+        let bar = div()
+            .h(px(4.5 * k))
+            .w_full()
+            .rounded_full()
+            .bg(rgba(p.track))
+            .overflow_hidden()
+            .child(div().h_full().w(relative(self.focus_timer.progress(now))).rounded_full().bg(rgb(ACCENT)));
+
+        // Lengths are only offered between sessions; the empty row keeps the layout still while one runs.
+        let mut chips = div().flex().flex_row().items_center().justify_between().gap(px(4.0 * k)).min_h(px(19.0 * k));
+        if idle {
+            let mut presets = div().flex().flex_row().items_center().gap(px(4.0 * k));
+            for secs in FOCUS_PRESETS_SECS {
+                let on = self.focus_timer.selected_secs() == secs;
+                presets = presets.child(self.chip_c(("fp", secs as usize), format!("{}m", secs / 60), on, cx, move |t, _, cx| {
+                    t.focus_timer.set_preset(secs);
+                    t.timer_done_until = 0.0;
+                    cx.notify();
+                }));
+            }
+            chips = chips.child(presets).child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(3.0 * k))
+                    .child(self.chip_c("fm-sub", "−5m", false, cx, |t, _, cx| {
+                        t.focus_timer.step_focus(-300);
+                        t.timer_done_until = 0.0;
+                        cx.notify();
+                    }))
+                    .child(self.chip_c("fm-add", "+5m", false, cx, |t, _, cx| {
+                        t.focus_timer.step_focus(300);
+                        t.timer_done_until = 0.0;
+                        cx.notify();
+                    })),
+            );
+        }
+
+        div().flex_1().flex().flex_col().justify_between().gap(px(8.0 * k)).child(main_row).child(bar).child(chips)
+    }
+
     fn osd_content(&self, now: f64) -> impl IntoElement {
         let k = self.layout.scale;
         let p = self.pal;
@@ -5067,7 +5227,7 @@ impl IslandView {
                             .text_size(px(11.5 * k))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(p.text))
-                            .child(self.tr("Timer done")),
+                            .child(if self.focus_done { self.tr("Focus done") } else { self.tr("Timer done") }),
                     ),
             )
             .child(
@@ -5076,8 +5236,15 @@ impl IslandView {
                     .text_color(rgb(ACCENT))
                     .child(self.tr("Dismiss")),
             )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.timer.dismiss();
+            .on_click(cx.listener(|this, _, window, cx| {
+                let view = if this.focus_done {
+                    this.focus_timer.dismiss();
+                    TimerView::Focus
+                } else {
+                    this.timer.dismiss();
+                    TimerView::Timer
+                };
+                this.edit(window, cx, |s| s.timer_view = view);
                 this.timer_done_until = 0.0;
                 this.island.select_tab(Tab::Timer);
                 this.island.click(this.now());
@@ -5086,11 +5253,11 @@ impl IslandView {
             }))
     }
 
-    fn timer_mini_content(&self, now: f64) -> impl IntoElement {
+    fn timer_mini_content(&self, timer: &Timer, now: f64) -> impl IntoElement {
         let k = self.layout.scale;
         let p = self.pal;
-        let rem = self.timer.remaining(now);
-        let prog = self.timer.progress(now);
+        let rem = timer.remaining(now);
+        let prog = timer.progress(now);
         div()
             .size_full()
             .px(px(10.0 * k))
@@ -5546,8 +5713,8 @@ impl Render for IslandView {
                 self.timer_done_content(cx).into_any_element()
             } else if self.music_mini_active(now) {
                 self.mini_content(now, window, true, cx).into_any_element()
-            } else if self.timer.phase() == TimerPhase::Running {
-                self.timer_mini_content(now).into_any_element()
+            } else if let Some(t) = self.countdown() {
+                self.timer_mini_content(t, now).into_any_element()
             } else if let Some(ev) = self.upcoming_event() {
                 self.upcoming_mini_content(&ev, window, true, cx)
                     .into_any_element()
