@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui_kit::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM, LRESULT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WIN32_ERROR, WPARAM, LRESULT, GetLastError, SetLastError};
 use windows::Win32::Graphics::Dwm::{
     DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_EXCLUDED_FROM_PEEK, DWMWA_NCRENDERING_POLICY,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, CombineRgn, CreateEllipticRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, HRGN,
     MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow, OffsetRgn, RGN_AND,
-    RGN_DIFF, RGN_OR, SetWindowRgn,
+    RGN_DIFF, RGN_OR,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -28,6 +28,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 static FOCUSABLE: AtomicBool = AtomicBool::new(false);
 static PREV_PROCS: Mutex<Vec<(isize, isize)>> = Mutex::new(Vec::new());
+
+// windows-rs binds SetWindowRgn as returning i32, truncating the previous region's HRGN — the
+// handle the caller owns and must delete. Declared correctly here: a leaked HRGN per call
+// exhausts the GDI table over days of animating, after which region updates fail and the island
+// keeps a stale clip (dead click spots) until restart.
+#[link(name = "user32")]
+unsafe extern "system" {
+    #[link_name = "SetWindowRgn"]
+    fn SetWindowRgnReal(hwnd: HWND, hrgn: HRGN, bredraw: i32) -> HRGN;
+}
 
 fn prev_proc(hwnd: isize) -> Option<isize> {
     PREV_PROCS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(h, _)| *h == hwnd).map(|(_, p)| *p)
@@ -200,9 +210,20 @@ pub fn set_region(hwnd: HWND, x0: i32, y0: i32, x1: i32, y1: i32, top: i32, bott
         if dx != 0 || dy != 0 {
             let _ = OffsetRgn(upper, dx, dy);
         }
-        // the window owns the region on success
-        if SetWindowRgn(hwnd, Some(upper), false) == 0 {
-            let _ = DeleteObject(upper.into());
+        // The window owns the new region; the returned handle is the previous one, ours to delete —
+        // leaking it exhausts the GDI table over days of animating and SetWindowRgn starts failing,
+        // leaving a stale region that makes parts of the island unclickable until restart.
+        // A NULL return can also mean "no previous region", so only a set last-error is a failure:
+        // deleting `upper` then would free a region the window already owns.
+        let _ = SetLastError(WIN32_ERROR(0));
+        let prev = SetWindowRgnReal(hwnd, upper, 0);
+        if prev.0.is_null() {
+            if GetLastError().0 != 0 {
+                let _ = DeleteObject(upper.into());
+                crate::win::log::log(&format!("SetWindowRgn failed for {x0},{y0}-{x1},{y1}"));
+            }
+        } else {
+            let _ = DeleteObject(prev.into());
         }
     }
 }
@@ -211,8 +232,14 @@ pub fn set_region(hwnd: HWND, x0: i32, y0: i32, x1: i32, y1: i32, top: i32, bott
 pub fn clear_region(hwnd: HWND) {
     unsafe {
         let empty = CreateRectRgn(0, 0, 0, 0);
-        if SetWindowRgn(hwnd, Some(empty), false) == 0 {
-            let _ = DeleteObject(empty.into());
+        let _ = SetLastError(WIN32_ERROR(0));
+        let prev = SetWindowRgnReal(hwnd, empty, 0);
+        if prev.0.is_null() {
+            if GetLastError().0 != 0 {
+                let _ = DeleteObject(empty.into());
+            }
+        } else {
+            let _ = DeleteObject(prev.into());
         }
     }
 }

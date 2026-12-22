@@ -464,6 +464,7 @@ struct IslandView {
     devices: Vec<island_core::devices::Device>,
     last_update_check: f64,
     last_topmost: f64,
+    last_region: f64,
     media_cmd: Sender<Cmd>,
     toast_cmd: Sender<win::toasts::ToastCmd>,
     rows: Vec<Row>,
@@ -754,6 +755,7 @@ impl IslandView {
             devices: Vec::new(),
             last_update_check: 0.0,
             last_topmost: 0.0,
+            last_region: 0.0,
             media_cmd,
             toast_cmd,
             rows: Vec::new(),
@@ -891,6 +893,30 @@ impl IslandView {
             self.last_topmost = now;
             if let Some(h) = self.hwnd {
                 win::window::force_topmost(h);
+            }
+        }
+
+        // The window region is the only thing clipping clicks to the silhouette; a lost SetWindowRgn
+        // leaves dead spots that used to need a restart. Re-assert it once a second while on screen —
+        // idempotent, and bRedraw = false means no repaint is forced.
+        if self.island.visible() && now - self.last_region > 1.0 {
+            self.last_region = now;
+            if let Some((h, key)) = self.region_target(now) {
+                self.region = key;
+                let hwnd_val = h.0 as isize;
+                cx.spawn(async move |_, _| {
+                    win::window::set_region(
+                        HWND(hwnd_val as *mut _),
+                        key[0],
+                        key[1],
+                        key[2],
+                        key[3],
+                        key[4],
+                        key[5],
+                        key[6],
+                    );
+                })
+                .detach();
             }
         }
 
@@ -1551,6 +1577,28 @@ impl IslandView {
 
     fn hit_layout(&self, now: f64) -> Layout {
         self.live(now, false)
+    }
+
+    /// The window region the island wants right now — same math render() uses — as `(hwnd, key, coords)`.
+    fn region_target(&self, now: f64) -> Option<(HWND, [i32; 8])> {
+        let h = self.hwnd?;
+        let l = self.live_layout(now);
+        let scale = self.scale;
+        let p = self.open.value(now) as f32;
+        let peek_v = self.peek.value(now) as f32;
+        let r = geometry::shape(&l, p, peek_v);
+        let (top, bottom) = geometry::radii(&l, p, r);
+        let ear = geometry::notch_ear(self.settings.style, l.scale, r);
+        let rt = if top > 0.5 { (top * scale).round() as i32 } else { 0 };
+        let rb = if bottom > 0.5 { (bottom * scale).round() as i32 } else { 0 };
+        let ear_px = if ear > 0.5 && rt == 0 { (ear * scale).round() as i32 } else { 0 };
+        let max_w = (l.window.w * scale).round() as i32;
+        let max_h = (l.window.h * scale).round() as i32;
+        let x0 = ((r.x * scale).round() as i32).clamp(0, max_w);
+        let y0 = ((r.y * scale).round() as i32).clamp(0, max_h);
+        let x1 = ((r.right() * scale).round() as i32).clamp(x0, max_w);
+        let y1 = ((r.bottom() * scale).round() as i32).clamp(y0, max_h);
+        Some((h, [x0, y0, x1, y1, rt, rb, ear_px, 1]))
     }
 
     fn on_screen(l: &Layout, r: RectF) -> RectF {
