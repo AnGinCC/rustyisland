@@ -62,6 +62,20 @@ pub fn decode_cover(bytes: &[u8]) -> (Option<Arc<Raw>>, Option<Arc<Raw>>, Option
     (Some(cover), Some(blur), accent)
 }
 
+/// An app or website icon with its empty border cut to a small, equal one, at most `max` px on a side.
+pub fn trim_icon(raw: Arc<Raw>, max: u32) -> Arc<Raw> {
+    let Some((side, px)) = island_core::icon::normalize(&raw.bgra, raw.w, raw.h) else { return raw };
+    match image::RgbaImage::from_raw(side, side, px) {
+        // the channels stay in BGRA order through the resize
+        Some(buf) if side > max => {
+            let small = image::imageops::resize(&buf, max, max, image::imageops::FilterType::Lanczos3);
+            Arc::new(Raw { w: max, h: max, bgra: small.into_raw() })
+        }
+        Some(buf) => Arc::new(Raw { w: side, h: side, bgra: buf.into_raw() }),
+        None => raw,
+    }
+}
+
 /// True when an icon image has non-empty dimensions and at least one visible pixel.
 pub fn has_visible_pixels(raw: &Raw) -> bool {
     raw.w > 0 && raw.h > 0 && raw.bgra.chunks_exact(4).any(|px| px[3] > 16)

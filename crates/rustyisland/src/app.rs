@@ -23,6 +23,7 @@ use island_core::calendar::{self, CalDate, CalOccurrence};
 use island_core::clipboard::{Entry as ClipEntry, History, preview};
 use island_core::clock;
 use island_core::cover::{Cover, Rect};
+use island_core::flip;
 use island_core::geometry::{self, Layout, RectF};
 use island_core::i18n::{Arg, Catalog};
 use island_core::marquee::{self, Marquee};
@@ -33,6 +34,7 @@ use island_core::settings::{Backdrop, ClipLayout, FilterMode, IdleNotch, Monitor
 use island_core::stopwatch::{self, Stopwatch};
 use island_core::state::{Island, Mode, Tab, Timing};
 use island_core::timer::{PRESETS_SECS, Timer, TimerPhase};
+use island_core::track_change::{self, TrackChange};
 use windows::Win32::Foundation::HWND;
 
 use crate::glass::{self, Poll, ShapeGlass};
@@ -50,11 +52,6 @@ const BADGE_FG: u32 = 0x1a1204;
 enum OsdKind {
     Volume { muted: bool },
     Brightness,
-}
-
-fn ease_out_cubic(t: f32) -> f32 {
-    let u = 1.0 - t.clamp(0.0, 1.0);
-    1.0 - u * u * u
 }
 
 fn pick_font(installed: &[String], candidates: &[&str], fallback: &str) -> SharedString {
@@ -465,13 +462,13 @@ struct IslandView {
     play_anim: Anim,
     /// Smooth blur wash fade (1.0 on, 0.0 off).
     blur_anim: Anim,
-    /// Smooth cover flip + title/artist fade-up on song change (0.0 -> 1.0).
-    track_anim: Anim,
-    prev_cover: Option<Arc<win::image::Raw>>,
+    /// The running song change (cover flip, title/artist leaving and rising), with the text that is leaving.
+    change: Option<TrackChange>,
+    leaving: (SharedString, String),
+    /// The cover's current flip picture, dropped from the GPU atlas when the next one replaces it.
+    flip_img: RefCell<Option<Arc<RenderImage>>>,
     /// Optimistic play/pause override right after clicking toggle (app, expected_playing, expiry_secs).
     play_override: Option<(String, bool, f64)>,
-    /// Optimistic track-change flip right after clicking next/prev (app, sig_before_click, expiry_secs).
-    skip_pending: Option<(String, Option<(String, String, String)>, f64)>,
     /// Calendar state read from rustyfiles' cached `.ics` feeds.
     cal_has_feeds: bool,
     cal_events: Vec<CalOccurrence>,
@@ -744,10 +741,10 @@ impl IslandView {
             media_seen: false,
             play_anim: Anim::new(0.0, Spring::new(26.0, 0.82)),
             blur_anim: Anim::new(blur_init, Spring::new(14.0, 1.0)),
-            track_anim: Anim::new(1.0, Spring::new(22.0, 0.90)),
-            prev_cover: None,
+            change: None,
+            leaving: (SharedString::default(), String::new()),
+            flip_img: RefCell::new(None),
             play_override: None,
-            skip_pending: None,
             cal_has_feeds: false,
             cal_events: Vec::new(),
             cal_selected: None,
@@ -872,11 +869,13 @@ impl IslandView {
             && !self.mini_flash_reveal(now)
             && !self.osd_reveal(now)
             && !self.timer_done_reveal(now);
+        // The mini notch opens from the same thin strip as the hidden one; once the pointer is in, its whole body counts.
+        let strip_only = hidden_now || (self.island.mode() == Mode::Closed && !self.island.pointer_inside());
         let inside = geometry::hit_hover(
             &l_hit,
             shape_screen,
             self.island.mode() == Mode::Open,
-            hidden_now,
+            strip_only,
             px_,
             py_,
         );
@@ -939,9 +938,16 @@ impl IslandView {
             self.play_anim.retarget(now, play_to, Spring::new(22.0, 0.85));
             changed = true;
         }
-        if self.prev_cover.is_some() && self.skip_pending.is_none() && self.track_anim.done(now) {
-            self.prev_cover = None;
-            self.prune_imgs();
+        if let Some(c) = &mut self.change {
+            // a skip the player never answered: bring the same text back
+            if c.gave_up(now) {
+                c.arrive(now);
+                changed = true;
+            }
+            if c.done(now) {
+                self.change = None;
+                changed = true;
+            }
         }
         let oh_to = (geometry::open_height(self.island.tab(), self.rows_in_tab())
             * self.layout.scale) as f64;
@@ -1074,6 +1080,14 @@ impl IslandView {
                     self.cal_events = occurrences;
                 }
                 Event::ToastAccess(ok) => self.toast_access = Some(ok),
+                Event::ToastIcon { id, icon } => {
+                    if self.feed.items().any(|x| x.id == id) {
+                        self.keep_img(&icon);
+                        self.toast_icons.insert(id, icon);
+                        self.prune_imgs();
+                        changed = true;
+                    }
+                }
                 Event::Cover(cover) => {
                     let was_fs = self.island.hidden_by_fullscreen();
                     self.island.fullscreen(cover == Cover::FullScreen);
@@ -1092,7 +1106,7 @@ impl IslandView {
                     }
                 }
                 Event::Media(mut rows) => {
-                    let prev_cover = self.current_row().and_then(|r| r.cover.clone());
+                    let before = self.track_text();
                     if let Some((ov_app, ov_play, until)) = self.play_override.clone() {
                         if let Some(r) = rows.iter_mut().find(|r| r.app == ov_app) {
                             if r.playing == ov_play {
@@ -1120,24 +1134,21 @@ impl IslandView {
                         .map(|r| (r.app.clone(), r.title.clone(), r.artist.clone()));
                     if sig != self.last_sig {
                         if self.media_seen && sig.is_some() {
-                            if self.skip_pending.is_some() {
-                                self.skip_pending = None;
-                                self.track_anim.retarget(now, 1.0, Spring::new(22.0, 0.90));
-                            } else {
-                                if let Some(pc) = &prev_cover {
-                                    self.keep_img(pc);
+                            match &mut self.change {
+                                Some(c) if c.waiting() => c.arrive(now),
+                                _ => {
+                                    if let Some(before) = before {
+                                        self.leaving = before;
+                                        self.change = Some(TrackChange::changed(now));
+                                    }
                                 }
-                                self.prev_cover = prev_cover;
-                                self.track_anim = Anim::new(0.0, Spring::new(22.0, 0.90));
-                                self.track_anim.retarget(now, 1.0, Spring::new(22.0, 0.90));
                             }
                             if self.settings.mini_on_change && !self.island.hidden_by_fullscreen() {
                                 self.mini_flash = now + 6.0;
                             }
                         } else if sig.is_none() {
                             self.mini_flash = 0.0;
-                            self.prev_cover = None;
-                            self.skip_pending = None;
+                            self.change = None;
                             self.play_override = None;
                         }
                         self.last_sig = sig;
@@ -1235,23 +1246,26 @@ impl IslandView {
                     cx.notify();
                 }
             }
-            Cmd::Next(app) | Cmd::Previous(app) => {
-                let cur_sig = self.current_row().map(|r| (r.app.clone(), r.title.clone(), r.artist.clone()));
-                if self.skip_pending.is_none() {
-                    let pc = self.current_row().and_then(|r| r.cover.clone());
-                    if let Some(c) = &pc {
-                        self.keep_img(c);
+            Cmd::Next(_) | Cmd::Previous(_) => {
+                if !self.change.is_some_and(|c| c.waiting()) {
+                    if let Some(before) = self.track_text() {
+                        self.leaving = before;
+                        self.change = Some(TrackChange::skipping(now));
+                        cx.notify();
                     }
-                    self.prev_cover = pc;
-                    self.track_anim = Anim::new(0.0, Spring::new(28.0, 0.92));
-                    self.track_anim.retarget(now, 0.5, Spring::new(28.0, 0.92));
                 }
-                self.skip_pending = Some((app.clone(), cur_sig, now + 0.45));
-                cx.notify();
             }
             _ => {}
         }
         let _ = self.media_cmd.send(cmd);
+    }
+
+    /// The title and artist of the current track, as the player tab words them.
+    fn track_text(&self) -> Option<(SharedString, String)> {
+        self.current_row().map(|r| {
+            let title = if r.title.is_empty() { &r.app } else { &r.title };
+            (title.clone().into(), r.artist.clone())
+        })
     }
 
     fn keep_img(&mut self, raw: &Arc<win::image::Raw>) {
@@ -1272,7 +1286,6 @@ impl IslandView {
             .flat_map(|r| [&r.cover, &r.blur, &r.icon])
             .flatten()
             .map(|a| Arc::as_ptr(a) as usize)
-            .chain(self.prev_cover.iter().map(|a| Arc::as_ptr(a) as usize))
             .chain(self.toast_icons.values().map(|a| Arc::as_ptr(a) as usize))
             .chain(
                 self.clip_images
@@ -1992,6 +2005,7 @@ impl IslandView {
 
         div()
             .w_full()
+            .flex_none()
             .h(px(26.0 * k))
             .flex()
             .flex_row()
@@ -2182,7 +2196,6 @@ impl IslandView {
         let app = row.app.clone();
         let activate_app = app.clone();
         let cover = self.pic(&row.cover);
-        let prev_cover = self.pic(&self.prev_cover);
         let icon = self.pic(&row.icon);
         let ctl = |id: &'static str,
                    glyph: u8,
@@ -2237,58 +2250,81 @@ impl IslandView {
         } else {
             (base_sz, base_sz)
         };
-        let flip_t = self.track_anim.value(now).clamp(0.0, 1.0) as f32;
-        let (flip_img, flip_w, flip_shade) = if flip_t < 0.995 && (prev_cover.is_some() || self.skip_pending.is_some()) {
-            if flip_t < 0.5 {
-                let f = flip_t * 2.0;
-                (prev_cover, rest_w * (1.0 - f).max(0.04), 0.38 * f)
-            } else {
-                let f = (flip_t - 0.5) * 2.0;
-                (cover.clone(), rest_w * f.max(0.04), 0.38 * (1.0 - f))
-            }
-        } else {
-            (cover.clone(), rest_w, 0.0)
-        };
-        let dim_alpha = ((1.0 - play_v) * 0.28 + flip_shade).clamp(0.0, 0.72);
-        let dim_hex_a = (dim_alpha * 255.0).round() as u32;
+        let dim = ((1.0 - play_v) * 0.28).clamp(0.0, 0.72);
+        let dim_hex_a = (dim * 255.0).round() as u32;
 
-        let cover_card = div()
-            .w(px(flip_w))
-            .h(px(rest_h))
-            .relative()
-            .rounded(px(11.0 * k))
-            .overflow_hidden()
-            .child(match flip_img {
-                Some(c) => img(c)
-                    .size_full()
-                    .rounded(px(11.0 * k))
-                    .object_fit(ObjectFit::Cover)
-                    .into_any_element(),
-                None => div()
-                    .size_full()
-                    .rounded(px(11.0 * k))
-                    .bg(rgba(if on_dark_media {
-                        0xffffff1c
-                    } else {
-                        self.pal.card
-                    }))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(Self::icon(IconName::Music.path(), 22.0 * k, dim_hex))
-                    .into_any_element(),
-            })
-            .when(dim_hex_a > 0, |d| {
-                d.child(
-                    div()
+        // While the song changes the cover turns in perspective: GPUI has no 3D, so each frame is drawn here.
+        if let Some(old) = self.flip_img.borrow_mut().take() {
+            let _ = window.drop_image(old);
+        }
+        let sf = window.scale_factor();
+        let flipped = self.change.and_then(|c| c.angle(now)).zip(row.cover.as_ref()).and_then(|(angle, raw)| {
+            let (cw, ch) = ((rest_w * sf).round() as u32, (rest_h * sf).round() as u32);
+            let mut f = flip::frame(&raw.bgra, raw.w, raw.h, cw, ch, 11.0 * k * sf, angle)?;
+            for px4 in f.px.chunks_exact_mut(4) {
+                for v in &mut px4[..3] {
+                    *v = (*v as f32 * (1.0 - dim)) as u8;
+                }
+            }
+            let (w, h) = (f.w, f.h);
+            let buf = image::RgbaImage::from_raw(w, h, f.px)?;
+            Some((Arc::new(RenderImage::new(vec![image::Frame::new(buf)])), w as f32 / sf, h as f32 / sf))
+        });
+
+        let cover_card = if let Some((frame, w, h)) = flipped {
+            *self.flip_img.borrow_mut() = Some(frame.clone());
+            div()
+                .w(px(rest_w))
+                .h(px(rest_h))
+                .relative()
+                .child(
+                    img(frame)
                         .absolute()
-                        .top_0()
-                        .left_0()
+                        .left(px((rest_w - w) / 2.0))
+                        .top(px((rest_h - h) / 2.0))
+                        .w(px(w))
+                        .h(px(h))
+                        .object_fit(ObjectFit::Fill),
+                )
+        } else {
+            div()
+                .w(px(rest_w))
+                .h(px(rest_h))
+                .relative()
+                .rounded(px(11.0 * k))
+                .overflow_hidden()
+                .child(match cover.clone() {
+                    Some(c) => img(c)
                         .size_full()
                         .rounded(px(11.0 * k))
-                        .bg(rgba(dim_hex_a)),
-                )
-            });
+                        .object_fit(ObjectFit::Cover)
+                        .into_any_element(),
+                    None => div()
+                        .size_full()
+                        .rounded(px(11.0 * k))
+                        .bg(rgba(if on_dark_media {
+                            0xffffff1c
+                        } else {
+                            self.pal.card
+                        }))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(Self::icon(IconName::Music.path(), 22.0 * k, dim_hex))
+                        .into_any_element(),
+                })
+                .when(dim_hex_a > 0, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                            .rounded(px(11.0 * k))
+                            .bg(rgba(dim_hex_a)),
+                    )
+                })
+        };
 
         let cover_el = div()
             .id("cover")
@@ -2326,7 +2362,7 @@ impl IslandView {
                                     img(i)
                                         .size_full()
                                         .rounded(px(5.0 * k))
-                                        .object_fit(ObjectFit::Cover),
+                                        .object_fit(ObjectFit::Contain),
                                 ),
                         )
                     }),
@@ -2348,18 +2384,14 @@ impl IslandView {
                 .child(media::clock(f as f64 * dur))
         });
 
-        let title_str: SharedString = if row.title.is_empty() {
-            row.app.clone().into()
-        } else {
-            row.title.clone().into()
-        };
         let open_music = self.island.mode() == Mode::Open && self.island.tab() == Tab::Music;
-        let title_t = ease_out_cubic((flip_t * 1.15).clamp(0.0, 1.0));
-        let art_t = ease_out_cubic(((flip_t - 0.12) / 0.88).clamp(0.0, 1.0));
-        let title_alpha = title_t;
-        let title_y = 10.0 * k * (1.0 - title_t);
-        let art_alpha = art_t;
-        let art_y = 8.0 * k * (1.0 - art_t);
+        let turn = self.change.map(|c| c.text(now));
+        let (title_str, artist_str) = match turn {
+            Some(t) if t.old => self.leaving.clone(),
+            _ => self.track_text().unwrap_or_default(),
+        };
+        let text_alpha = turn.map_or(1.0, |t| t.alpha);
+        let text_y = turn.map_or(0.0, |t| t.offset * track_change::SHIFT * 16.5 * k);
         let seek_h = if self.seek_hover.is_some() || self.drag_seek.is_some() { 5.5 * k } else { 4.0 * k };
 
         div()
@@ -2382,11 +2414,13 @@ impl IslandView {
                             .flex()
                             .flex_col()
                             .gap(px(1.0 * k))
+                            // room for the text to travel without being cut off
+                            .py(px(10.0 * k))
                             .child(
                                 div()
                                     .relative()
-                                    .top(px(title_y))
-                                    .opacity(title_alpha)
+                                    .top(px(text_y))
+                                    .opacity(text_alpha)
                                     .child(self.scroll_text(
                                         "m-title".into(),
                                         title_str,
@@ -2404,13 +2438,13 @@ impl IslandView {
                             .child(
                                 div()
                                     .relative()
-                                    .top(px(art_y))
-                                    .opacity(art_alpha)
+                                    .top(px(text_y))
+                                    .opacity(text_alpha)
                                     .truncate()
                                     .font_family(self.ui_font.clone())
                                     .text_size(px(13.0 * k))
                                     .text_color(rgba(dim_col))
-                                    .child(row.artist.clone()),
+                                    .child(artist_str),
                             ),
                     )
                     .child(
@@ -2675,7 +2709,7 @@ impl IslandView {
                 cx.stop_propagation();
             }))
             .child(match self.toast_icons.get(&id).and_then(|r| self.pic(&Some(r.clone()))) {
-                Some(i) => div().size(px(32.0 * k)).flex_none().child(img(i).size_full().rounded(px(9.0 * k)).object_fit(ObjectFit::Cover)).into_any_element(),
+                Some(i) => div().size(px(30.0 * k)).flex_none().child(img(i).size_full().rounded(px(7.0 * k)).object_fit(ObjectFit::Contain)).into_any_element(),
                 None => div()
                     .size(px(32.0 * k))
                     .flex_none()
@@ -4892,7 +4926,7 @@ impl Render for IslandView {
                 && self.oh.done(now)
                 && self.play_anim.done(now)
                 && self.blur_anim.done(now)
-                && self.track_anim.done(now)
+                && self.change.is_none_or(|c| c.done(now))
                 && self.osd_anim.done(now)
                 && self.osd_val.done(now));
         if self.animating {
@@ -5015,7 +5049,8 @@ impl Render for IslandView {
                     .flex_col()
                     .gap(px(6.0 * k))
                     .child(self.tab_bar(has_music_blur, cx))
-                    .child(body),
+                    // the body takes the overflow while the panel is still growing, so the tabs stay put
+                    .child(div().flex_1().min_h(px(0.)).flex().flex_col().child(body)),
             );
         } else if peek_v > 0.5 {
             if let Some(n) = self.feed.latest() {

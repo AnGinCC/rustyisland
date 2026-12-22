@@ -48,6 +48,8 @@ pub enum Event {
     },
     /// Windows refused (or allowed) reading notifications.
     ToastAccess(bool),
+    /// A website's own icon, fetched after its notification was already shown.
+    ToastIcon { id: u32, icon: std::sync::Arc<image::Raw> },
     Media(Vec<media::Row>),
     /// Foreground window coverage changed on the island's monitor.
     Cover(Cover),

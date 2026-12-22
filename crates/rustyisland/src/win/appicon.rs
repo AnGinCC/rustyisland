@@ -32,11 +32,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR, w};
 
-use super::image::{Raw, decode, has_visible_pixels, read_stream};
+use super::image::{Raw, decode, has_visible_pixels, read_stream, trim_icon};
 
 /// By Windows' name for the program (an AppUserModelID such as `Spotify.exe`, `Chrome`, `Microsoft.ZuneMusic_8wekyb3d8bbwe!App`).
 pub fn for_app(id: &str) -> Option<Arc<Raw>> {
-    packaged(id).or_else(|| shell_icon(id)).or_else(|| from_exe(id))
+    // Store apps: the Start menu's icon is the unpadded one, their logo asset often sits in a wide empty frame.
+    let found = if id.contains('!') {
+        shell_icon(id).or_else(|| packaged(id))
+    } else {
+        packaged(id).or_else(|| shell_icon(id))
+    };
+    found.or_else(|| from_exe(id)).map(|raw| trim_icon(raw, 96))
 }
 
 /// Readable fallback app name derived from an AUMID when `DisplayName()` is empty or an unresolved resource string.
@@ -162,8 +168,8 @@ fn candidate_exes(aumid: &str, display: &str) -> Vec<String> {
 
 fn packaged(id: &str) -> Option<Arc<Raw>> {
     let info = AppInfo::GetFromAppUserModelId(&HSTRING::from(id)).ok()?;
-    let logo = info.DisplayInfo().ok()?.GetLogo(Size { Width: 64.0, Height: 64.0 }).ok()?;
-    let raw = decode(&read_stream(&logo)?, 96)?;
+    let logo = info.DisplayInfo().ok()?.GetLogo(Size { Width: 256.0, Height: 256.0 }).ok()?;
+    let raw = decode(&read_stream(&logo)?, 256)?;
     has_visible_pixels(&raw).then_some(raw)
 }
 
@@ -172,7 +178,7 @@ fn shell_icon(id: &str) -> Option<Arc<Raw>> {
         let parsing = format!("shell:AppsFolder\\{id}");
         let factory: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(parsing), None::<&IBindCtx>).ok()?;
         for flags in [SIIGBF_ICONONLY, SIIGBF_BIGGERSIZEOK] {
-            if let Ok(hbm) = factory.GetImage(SIZE { cx: 64, cy: 64 }, flags) {
+            if let Ok(hbm) = factory.GetImage(SIZE { cx: 128, cy: 128 }, flags) {
                 let out = bitmap_pixels(hbm);
                 let _ = DeleteObject(hbm.into());
                 if let Some(raw) = out.filter(|r| has_visible_pixels(r)) {

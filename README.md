@@ -43,7 +43,7 @@ banners off for all). Notifications still reach the Action Center and rustyislan
 
 - The clipboard history (text and images) lives in memory. It is written to disk (`clipboard.json` and `clips/`) only if you turn on **Keep clipboard history**.
 - Copies that password managers mark as sensitive (Windows' "exclude from history" formats) are never recorded.
-- Nothing leaves your PC; rustyisland makes no network requests.
+- Nothing you copy, play or receive is sent anywhere. The one network request: for a website's notification, its icon is fetched from that website itself (no third-party icon service).
 
 ## Settings
 

@@ -4,13 +4,17 @@
 //! then peeks for new arrivals. Falls back through WinRT `GetLogo`, `shell:AppsFolder`, and running exe icons.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use island_core::notifications::Notif;
-use windows::Foundation::TypedEventHandler;
+use island_core::web;
+use windows::Foundation::{TypedEventHandler, Uri};
+use windows::Storage::Streams::DataReader;
 use windows::UI::Notifications::Management::{UserNotificationListener, UserNotificationListenerAccessStatus};
 use windows::UI::Notifications::{KnownNotificationBindings, NotificationKinds, UserNotification};
+use windows::Web::Http::HttpClient;
+use windows::core::HSTRING;
 
 use super::image::{self, Raw};
 use super::{Event, Tx, unix_now};
@@ -27,39 +31,79 @@ fn resolve_logo(
     display: &str,
     cache: &mut HashMap<String, Option<Arc<Raw>>>,
 ) -> Option<Arc<Raw>> {
-    // 1. Try WinRT toast app logo directly.
-    let direct = n
-        .AppInfo()
-        .ok()
-        .and_then(|ai| ai.DisplayInfo().ok())
-        .and_then(|di| di.GetLogo(windows::Foundation::Size { Width: 64.0, Height: 64.0 }).ok())
-        .and_then(|r| image::read_stream(&r))
-        .and_then(|bytes| image::decode(&bytes, 96))
-        .filter(|raw| image::has_visible_pixels(raw));
-    if let Some(raw) = direct {
-        if !aumid.is_empty() {
-            cache.insert(aumid.to_string(), Some(raw.clone()));
-        }
-        return Some(raw);
-    }
-
-    // 2. Fallback to cached or freshly resolved AUMID / display-name app icon.
     let key = if !aumid.is_empty() { aumid } else { display };
-    if key.is_empty() {
-        return None;
-    }
     if let Some(hit) = cache.get(key) {
         return hit.clone();
     }
-    let found = (!aumid.is_empty())
-        .then(|| super::appicon::for_app(aumid))
-        .flatten()
-        .or_else(|| (!display.is_empty() && display != aumid).then(|| super::appicon::for_app(display)).flatten());
-    cache.insert(key.to_string(), found.clone());
+    // The toast's own logo, then the program's icon; Store apps the other way round (their logo is heavily padded).
+    let direct = || {
+        n.AppInfo()
+            .ok()
+            .and_then(|ai| ai.DisplayInfo().ok())
+            .and_then(|di| di.GetLogo(windows::Foundation::Size { Width: 256.0, Height: 256.0 }).ok())
+            .and_then(|r| image::read_stream(&r))
+            .and_then(|bytes| image::decode(&bytes, 256))
+            .filter(|raw| image::has_visible_pixels(raw))
+            .map(|raw| image::trim_icon(raw, 96))
+    };
+    let program = || {
+        (!aumid.is_empty())
+            .then(|| super::appicon::for_app(aumid))
+            .flatten()
+            .or_else(|| (!display.is_empty() && display != aumid).then(|| super::appicon::for_app(display)).flatten())
+    };
+    let found = if aumid.contains('!') { program().or_else(direct) } else { direct().or_else(program) };
+    if !key.is_empty() {
+        cache.insert(key.to_string(), found.clone());
+    }
     found
 }
 
-fn convert(n: &UserNotification) -> Option<(Notif, String, String)> {
+/// Icons of websites, by host, filled by the threads that fetch them.
+type SiteIcons = Arc<Mutex<HashMap<String, Option<Arc<Raw>>>>>;
+
+/// The site's own icon, asked from the site itself (no third-party icon service).
+fn fetch_site_icon(host: &str) -> Option<Arc<Raw>> {
+    let client = HttpClient::new().ok()?;
+    ["apple-touch-icon.png", "favicon.ico"].iter().find_map(|file| {
+        let uri = Uri::CreateUri(&HSTRING::from(format!("https://{host}/{file}"))).ok()?;
+        let buffer = client.GetBufferAsync(&uri).ok()?.join().ok()?;
+        let len = buffer.Length().ok()?;
+        if len == 0 || len > 2 * 1024 * 1024 {
+            return None;
+        }
+        let mut bytes = vec![0u8; len as usize];
+        DataReader::FromBuffer(&buffer).ok()?.ReadBytes(&mut bytes).ok()?;
+        let raw = image::decode(&bytes, 256)?;
+        image::has_visible_pixels(&raw).then(|| image::trim_icon(raw, 96))
+    })
+}
+
+/// Sends the toast on, with its website's icon when it has one: straight away if already known, else when it arrives.
+fn deliver(tx: &Tx, sites: &SiteIcons, host: Option<String>, notif: Notif, icon: Option<Arc<Raw>>, peek: bool) -> bool {
+    let id = notif.id;
+    let known = host.as_ref().and_then(|h| sites.lock().ok()?.get(h).cloned());
+    let icon = known.clone().flatten().or(icon);
+    if tx.send(Event::Toast { notif, icon, peek }).is_err() {
+        return false;
+    }
+    if let (Some(host), None) = (host, known) {
+        let (tx, sites) = (tx.clone(), sites.clone());
+        std::thread::spawn(move || {
+            super::init_com();
+            let found = fetch_site_icon(&host);
+            if let Ok(mut all) = sites.lock() {
+                all.insert(host, found.clone());
+            }
+            if let Some(icon) = found {
+                let _ = tx.send(Event::ToastIcon { id, icon });
+            }
+        });
+    }
+    true
+}
+
+fn convert(n: &UserNotification) -> Option<(Notif, String, String, Option<String>)> {
     let id = n.Id().ok()?;
     let (aumid, mut app) = match n.AppInfo() {
         Ok(info) => (
@@ -75,7 +119,9 @@ fn convert(n: &UserNotification) -> Option<(Notif, String, String)> {
     let mut lines = binding.GetTextElements().ok()?.into_iter().map(|t| t.Text().map(|s| s.to_string()).unwrap_or_default());
     let title = lines.next().unwrap_or_default();
     let body = lines.collect::<Vec<_>>().join("\n");
-    Some((Notif { id, aumid: aumid.clone(), app: app.clone(), title, body, at: unix_now() }, aumid, app))
+    // A website's notification carries its address as a line: use it for the icon and leave it out of the text.
+    let (host, body) = if web::is_browser(&aumid, &app) { web::take_origin(&body) } else { (None, body) };
+    Some((Notif { id, aumid: aumid.clone(), app: app.clone(), title, body, at: unix_now() }, aumid, app, host))
 }
 
 pub fn spawn(tx: Tx) -> mpsc::Sender<ToastCmd> {
@@ -114,6 +160,7 @@ pub fn spawn(tx: Tx) -> mpsc::Sender<ToastCmd> {
             .ok();
         let mut known: HashSet<u32> = HashSet::new();
         let mut icon_cache: HashMap<String, Option<Arc<Raw>>> = HashMap::new();
+        let sites = SiteIcons::default();
         let mut first = true;
         loop {
             let mut should_read = first;
@@ -166,9 +213,9 @@ pub fn spawn(tx: Tx) -> mpsc::Sender<ToastCmd> {
                     // Seed up to the latest 10 existing notifications quietly without peeking.
                     let start = items.len().saturating_sub(10);
                     for n in &items[start..] {
-                        if let Some((notif, aumid, display)) = convert(n) {
+                        if let Some((notif, aumid, display, host)) = convert(n) {
                             let icon = resolve_logo(n, &aumid, &display, &mut icon_cache);
-                            if tx.send(Event::Toast { notif, icon, peek: false }).is_err() {
+                            if !deliver(&tx, &sites, host, notif, icon, false) {
                                 if let Some(t) = token {
                                     let _ = listener.RemoveNotificationChanged(t);
                                 }
@@ -180,9 +227,9 @@ pub fn spawn(tx: Tx) -> mpsc::Sender<ToastCmd> {
                     for n in &items {
                         let Ok(id) = n.Id() else { continue };
                         if !known.contains(&id) {
-                            if let Some((notif, aumid, display)) = convert(n) {
+                            if let Some((notif, aumid, display, host)) = convert(n) {
                                 let icon = resolve_logo(n, &aumid, &display, &mut icon_cache);
-                                if tx.send(Event::Toast { notif, icon, peek: true }).is_err() {
+                                if !deliver(&tx, &sites, host, notif, icon, true) {
                                     if let Some(t) = token {
                                         let _ = listener.RemoveNotificationChanged(t);
                                     }

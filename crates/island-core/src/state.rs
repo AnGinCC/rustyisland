@@ -121,6 +121,10 @@ impl Island {
             && (self.timing.always_hide || (self.maximized && self.timing.hide_on_maximized))
     }
 
+    pub fn pointer_inside(&self) -> bool {
+        self.pointer_inside
+    }
+
     /// Hidden by a full-screen program, "Always hide", or a maximized window (the user's switches), whatever the pointer is doing.
     pub fn hidden(&self) -> bool {
         self.hidden_by_fullscreen() || self.hidden_soft()
