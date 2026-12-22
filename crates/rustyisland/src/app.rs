@@ -30,7 +30,7 @@ use island_core::i18n::{Arg, Catalog};
 use island_core::marquee::{self, Marquee};
 use island_core::media::{self, AppFilter, AutoPause};
 use island_core::motion::{Anim, Spring};
-use island_core::notifications::{Feed, ago};
+use island_core::notifications::{Feed, Notif, ago, is_own, own_id};
 use island_core::settings::{Backdrop, ClipLayout, FilterMode, IdleNotch, Monitor, Settings, Style, TimerView};
 use island_core::stopwatch::{self, Stopwatch};
 use island_core::state::{Island, Mode, Tab, Timing};
@@ -566,6 +566,10 @@ fn popups_held() -> bool {
     hold_clock_ms() < POPUP_HOLD_UNTIL_MS.load(Ordering::Relaxed)
 }
 
+/// Where one of the island's own notifications came from, in the place of an app's id.
+const TIMER_SOURCE: &str = "rustyisland.timer";
+const FOCUS_SOURCE: &str = "rustyisland.focus";
+
 /// What every island view shares: the broadcast event bus and the worker command channels.
 /// One view exists per monitor in "every monitor" mode; the watchers themselves run once.
 #[derive(Clone)]
@@ -1008,6 +1012,14 @@ impl IslandView {
         let focus_done = self.focus_timer.tick(now);
         if timer_done || focus_done {
             win::sysinfo::chime();
+            // The banner below lasts 6 s and stays away in full screen; a notification also peeks there and is kept
+            // in its tab (#20).
+            if timer_done {
+                self.post_timer_done(false);
+            }
+            if focus_done {
+                self.post_timer_done(true);
+            }
             if !self.island.hidden_by_fullscreen() {
                 self.timer_done_until = now + 6.0;
                 self.focus_done = focus_done;
@@ -1317,7 +1329,7 @@ impl IslandView {
                         self.toast_icons.retain(|k, _| live_ids.contains(k));
                         self.prune_imgs();
                         // A running focus session holds the pop-up; the notification is still listed in its tab.
-                        if peek && !popups_held() {
+                        if peek && (is_own(id) || !popups_held()) {
                             self.island.notification(now);
                             if self.island.hidden() {
                                 if let Some(h) = self.hwnd {
@@ -3068,7 +3080,43 @@ impl IslandView {
         let _ = self.media_cmd.send(Cmd::Volume(v));
     }
 
-    fn open_notif(&mut self, id: u32, cx: &mut Context<Self>) {
+    /// Tells every monitor's island that a countdown ended, as a notification of the island's own.
+    fn post_timer_done(&self, focus: bool) {
+        let (timer, app, title, source) = if focus {
+            (&self.focus_timer, self.tr("Focus"), self.tr("Focus done"), FOCUS_SOURCE)
+        } else {
+            (&self.timer, self.tr("Timer"), self.tr("Timer done"), TIMER_SOURCE)
+        };
+        let length = island_core::timer::format_countdown(timer.selected_secs() as f64, false);
+        let notif = Notif {
+            id: own_id(),
+            aumid: source.to_string(),
+            app: app.to_string(),
+            title: title.to_string(),
+            body: format!("{} ({length})", self.tr("Time's up!")),
+            at: win::unix_now(),
+        };
+        let _ = self.tx.send(win::Event::Toast { notif, icon: None, peek: true });
+    }
+
+    fn open_notif(&mut self, id: u32, window: &mut Window, cx: &mut Context<Self>) {
+        // The island's own: show the countdown it came from instead of launching an app.
+        if is_own(id) {
+            let focus = self.feed.get(id).is_some_and(|n| n.aumid == FOCUS_SOURCE);
+            let view = if focus { TimerView::Focus } else { TimerView::Timer };
+            self.feed.remove(id);
+            if focus {
+                self.focus_timer.dismiss();
+            } else {
+                self.timer.dismiss();
+            }
+            self.timer_done_until = 0.0;
+            self.edit(window, cx, |s| s.timer_view = view);
+            self.island.select_tab(Tab::Timer);
+            self.island.click(self.now());
+            cx.notify();
+            return;
+        }
         if let Some(n) = self.feed.get(id).cloned() {
             let _ = self.toast_cmd.send(win::toasts::ToastCmd::Activate { id, aumid: n.aumid, app: n.app });
         }
@@ -3083,7 +3131,9 @@ impl IslandView {
     }
 
     fn dismiss_notif(&mut self, id: u32, cx: &mut Context<Self>) {
-        let _ = self.toast_cmd.send(win::toasts::ToastCmd::Dismiss(id));
+        if !is_own(id) {
+            let _ = self.toast_cmd.send(win::toasts::ToastCmd::Dismiss(id));
+        }
         self.feed.remove(id);
         self.toast_icons.remove(&id);
         self.prune_imgs();
@@ -3119,8 +3169,8 @@ impl IslandView {
             .cursor_pointer()
             .bg(rgba(p.card))
             .hover(move |s| s.bg(rgba(p.hover)))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.open_notif(id, cx);
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_notif(id, window, cx);
                 cx.stop_propagation();
             }))
             .child(match self.toast_icons.get(&id).and_then(|r| self.pic(&Some(r.clone()))) {
@@ -5658,10 +5708,10 @@ impl Render for IslandView {
             .overflow_hidden()
             .text_size(px(12.5 * k))
             .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| this.context_menu(cx)))
-            .on_click(cx.listener(|this, _, _, cx| {
+            .on_click(cx.listener(|this, _, window, cx| {
                 if this.island.mode() == Mode::Peek {
                     if let Some(id) = this.feed.latest().map(|n| n.id) {
-                        this.open_notif(id, cx);
+                        this.open_notif(id, window, cx);
                         return;
                     }
                 }

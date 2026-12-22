@@ -2,6 +2,22 @@
 //! notification listener and calls [`Feed::push`].
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// The island's own notifications (a finished timer) take ids counting down from the top, so they never
+/// meet Windows' ids, which count up from the bottom.
+const OWN_ID_FLOOR: u32 = u32::MAX - 1_000_000;
+
+/// A fresh id for a notification the island posts itself. Fresh each time, so every one peeks.
+pub fn own_id() -> u32 {
+    static NEXT: AtomicU32 = AtomicU32::new(u32::MAX);
+    NEXT.fetch_sub(1, Ordering::Relaxed)
+}
+
+/// Whether the island posted it: Windows knows nothing about it, and a focus session does not hold it.
+pub fn is_own(id: u32) -> bool {
+    id > OWN_ID_FLOOR
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notif {
@@ -154,5 +170,13 @@ mod tests {
         assert_eq!(ago(100 + 90_000, 100), "yesterday");
         assert_eq!(ago(100 + 5 * 86_400, 100), "5 d");
         assert_eq!(ago(5, 100), "now");
+    }
+
+    #[test]
+    fn each_own_notification_peeks_and_none_passes_for_a_windows_one() {
+        let (a, b) = (own_id(), own_id());
+        assert_ne!(a, b);
+        assert!(is_own(a) && is_own(b));
+        assert!(!is_own(1) && !is_own(250_000));
     }
 }
