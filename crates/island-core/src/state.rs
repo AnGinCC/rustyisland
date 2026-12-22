@@ -11,6 +11,8 @@ pub enum Tab {
     Timer,
     Notifications,
     Clipboard,
+    /// Battery levels of connected devices.
+    Devices,
     /// The gear: the island's own settings. Always available.
     Settings,
 }

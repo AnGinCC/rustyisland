@@ -4,6 +4,7 @@ pub mod appicon;
 pub mod brightness;
 pub mod calendar;
 pub mod clipboard;
+pub mod devices;
 pub mod cover;
 pub mod image;
 pub mod instance;
@@ -14,6 +15,7 @@ pub mod owner;
 pub mod startup;
 pub mod sysinfo;
 pub mod toasts;
+pub mod update;
 pub mod volume;
 pub mod window;
 
@@ -51,6 +53,9 @@ pub enum Event {
     /// A website's own icon, fetched after its notification was already shown.
     ToastIcon { id: u32, icon: std::sync::Arc<image::Raw> },
     Media(Vec<media::Row>),
+    Devices(Vec<island_core::devices::Device>),
+    /// The right-click menu closed, with the chosen item if any.
+    Menu(Option<u32>),
     /// Foreground window coverage changed on the island's monitor.
     Cover(Cover),
     /// A second start of the program: show the settings.

@@ -234,7 +234,7 @@ impl Settings {
     /// The main tabs, always shown in order.
     pub fn tabs(&self) -> Vec<crate::state::Tab> {
         use crate::state::Tab;
-        vec![Tab::Music, Tab::Calendar, Tab::Timer, Tab::Notifications, Tab::Clipboard]
+        vec![Tab::Music, Tab::Calendar, Tab::Timer, Tab::Notifications, Tab::Clipboard, Tab::Devices]
     }
 }
 
@@ -342,7 +342,7 @@ mod tests {
     fn all_tabs_are_always_enabled_even_with_legacy_toml() {
         use crate::state::Tab;
         let legacy = Settings::parse("music = false\nnotifications = false\nclipboard = false\n").unwrap();
-        assert_eq!(legacy.tabs(), vec![Tab::Music, Tab::Calendar, Tab::Timer, Tab::Notifications, Tab::Clipboard]);
-        assert_eq!(Settings::default().tabs(), vec![Tab::Music, Tab::Calendar, Tab::Timer, Tab::Notifications, Tab::Clipboard]);
+        assert_eq!(legacy.tabs(), vec![Tab::Music, Tab::Calendar, Tab::Timer, Tab::Notifications, Tab::Clipboard, Tab::Devices]);
+        assert_eq!(Settings::default().tabs(), vec![Tab::Music, Tab::Calendar, Tab::Timer, Tab::Notifications, Tab::Clipboard, Tab::Devices]);
     }
 }

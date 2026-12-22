@@ -11,6 +11,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
+      - name: The tag must match the version
+        shell: pwsh
+        run: |
+          $v = "${{ github.ref_name }}".TrimStart("v")
+          if (-not (Select-String -Path Cargo.toml -Pattern "^version = `"$v`"" -Quiet)) { throw "tag v$v does not match Cargo.toml: pull main before tagging" }
       - run: cargo test --workspace
       - run: cargo build --release -p rustyisland
       - name: Package

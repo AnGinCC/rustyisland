@@ -39,6 +39,10 @@ rustyisland reads the toasts Windows receives. It cannot stop Windows from also 
 unless you switch Windows' pop-ups off: **Settings › System › Notifications › Notification banners** (per app, or turn the
 banners off for all). Notifications still reach the Action Center and rustyisland.
 
+## Device batteries
+
+The Devices tab shows the battery levels Windows knows about, mostly Bluetooth mice, keyboards, headsets and controllers. Devices on a maker's own USB dongle do not report to Windows.
+
 ## Privacy
 
 - The clipboard history (text and images) lives in memory. It is written to disk (`clipboard.json` and `clips/`) only if you turn on **Keep clipboard history**.

@@ -15,6 +15,7 @@ rf-glass = { git = "https://github.com/CHEYCKIT/rustyfiles", rev = "d810b8b8cb27
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp", "ico"] }
 raw-window-handle = "0.6"
 windows-core = "0.62"
+windows-collections = "0.3"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Globalization",
@@ -48,6 +49,7 @@ windows = { version = "0.62", features = [
     "Win32_Media_Audio_Endpoints",
     "Storage_Streams",
     "Web_Http",
+    "Devices_Enumeration",
     "Foundation",
     "Foundation_Collections",
     "Media_Control",

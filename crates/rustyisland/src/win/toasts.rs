@@ -115,9 +115,24 @@ fn convert(n: &UserNotification) -> Option<(Notif, String, String, Option<String
     if app.trim().is_empty() || app.starts_with("ms-resource:") {
         app = if !aumid.is_empty() { super::appicon::app_display_fallback(&aumid) } else { "App".to_string() };
     }
-    let binding = n.Notification().ok()?.Visual().ok()?.GetBinding(&KnownNotificationBindings::ToastGeneric().ok()?).ok()?;
-    let mut lines = binding.GetTextElements().ok()?.into_iter().map(|t| t.Text().map(|s| s.to_string()).unwrap_or_default());
-    let title = lines.next().unwrap_or_default();
+    // Some of Windows' own notifications use an older template, or none we can name: take whatever text there is,
+    // and show the notification even without any.
+    let visual = n.Notification().and_then(|n| n.Visual()).ok();
+    let binding = visual.and_then(|v| {
+        KnownNotificationBindings::ToastGeneric()
+            .and_then(|name| v.GetBinding(&name))
+            .ok()
+            .or_else(|| v.Bindings().ok()?.into_iter().next())
+    });
+    let texts: Vec<String> = binding
+        .and_then(|b| b.GetTextElements().ok())
+        .map(|list| list.into_iter().filter_map(|t| t.Text().ok()).map(|s| s.to_string()).collect())
+        .unwrap_or_default();
+    if texts.is_empty() {
+        super::log::log(&format!("notification without readable text from {app} ({aumid})"));
+    }
+    let mut lines = texts.into_iter();
+    let title = lines.next().unwrap_or_else(|| app.clone());
     let body = lines.collect::<Vec<_>>().join("\n");
     // A website's notification carries its address as a line: use it for the icon and leave it out of the text.
     let (host, body) = if web::is_browser(&aumid, &app) { web::take_origin(&body) } else { (None, body) };
@@ -179,7 +194,7 @@ pub fn spawn(tx: Tx) -> mpsc::Sender<ToastCmd> {
                 }
             };
             if !first {
-                match cmd_rx.recv_timeout(Duration::from_millis(800)) {
+                match cmd_rx.recv_timeout(Duration::from_millis(400)) {
                     Ok(cmd) => {
                         handle(cmd);
                         while let Ok(more) = cmd_rx.try_recv() {

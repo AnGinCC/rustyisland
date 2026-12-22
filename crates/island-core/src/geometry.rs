@@ -132,6 +132,8 @@ pub fn open_height(tab: crate::state::Tab, items: usize) -> f32 {
         Tab::Timer => 206.0,
         Tab::Notifications => (bar + 12.0 + 64.0 * items.clamp(1, 5) as f32).clamp(136.0, OPEN_SIZE.1),
         Tab::Clipboard => (bar + 12.0 + 36.0 + 38.0 * items.clamp(1, 8) as f32).clamp(168.0, OPEN_SIZE.1),
+        // cards of battery levels, three to a row
+        Tab::Devices => (bar + 20.0 + 100.0 * items.div_ceil(3).clamp(1, 3) as f32).clamp(168.0, OPEN_SIZE.1),
         Tab::Settings => OPEN_SIZE.1,
     }
 }

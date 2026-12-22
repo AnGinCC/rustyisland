@@ -287,30 +287,52 @@ pub fn placement(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
 use windows::Win32::UI::WindowsAndMessaging::ShowWindow;
 
 /// A native popup menu at the pointer (it can leave the island's shape, which clips everything we draw). `items` are
-/// `(id, label)`, id 0 is a separator. Returns the chosen id, `None` when dismissed. Blocks until the menu closes.
-pub fn popup_menu(hwnd: HWND, items: &[(u32, String)]) -> Option<u32> {
+/// `(id, label)`, id 0 is a separator; `done` gets the chosen id, `None` when dismissed. A menu runs its own message
+/// loop, so it lives on its own thread with its own hidden owner window: run from the island's event handlers it
+/// re-entered GPUI and crashed.
+pub fn popup_menu(items: Vec<(u32, String)>, done: impl FnOnce(Option<u32>) + Send + 'static) {
     use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, MF_SEPARATOR, MF_STRING, PostMessageW, TPM_RETURNCMD,
-        TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_NULL,
+        AppendMenuW, CreatePopupMenu, CreateWindowExW, DestroyMenu, DestroyWindow, GetCursorPos, MF_SEPARATOR, MF_STRING,
+        PostMessageW, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_NULL, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
-    unsafe {
-        let menu = CreatePopupMenu().ok()?;
-        for (id, label) in items {
-            if *id == 0 {
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
-                continue;
+    std::thread::spawn(move || unsafe {
+        let Ok(owner) = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            windows::core::w!("STATIC"),
+            windows::core::w!(""),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            None,
+            None,
+        ) else {
+            done(None);
+            return;
+        };
+        let mut chosen = None;
+        if let Ok(menu) = CreatePopupMenu() {
+            for (id, label) in &items {
+                if *id == 0 {
+                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
+                    continue;
+                }
+                let wide: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
+                let _ = AppendMenuW(menu, MF_STRING, *id as usize, windows::core::PCWSTR(wide.as_ptr()));
             }
-            let wide: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
-            let _ = AppendMenuW(menu, MF_STRING, *id as usize, windows::core::PCWSTR(wide.as_ptr()));
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            // A menu closes on an outside click or Esc only if its owner is the foreground window.
+            let _ = SetForegroundWindow(owner);
+            let cmd = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, pt.x, pt.y, owner, None);
+            let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = DestroyMenu(menu);
+            chosen = (cmd.0 != 0).then_some(cmd.0 as u32);
         }
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        // A menu closes when you click elsewhere only if its owner is the foreground window.
-        set_focusable(hwnd, true);
-        let cmd = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, pt.x, pt.y, hwnd, None);
-        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-        set_focusable(hwnd, false);
-        let _ = DestroyMenu(menu);
-        (cmd.0 != 0).then_some(cmd.0 as u32)
-    }
+        let _ = DestroyWindow(owner);
+        done(chosen);
+    });
 }

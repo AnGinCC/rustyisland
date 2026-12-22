@@ -17,7 +17,12 @@ pub struct OwnerWatch {
     exe: Option<String>,
     /// A watched process was seen running; an empty `handles` after that means it left.
     seen: bool,
+    /// Since when none has been running.
+    gone_since: Option<std::time::Instant>,
 }
+
+/// rustyfiles starting up (at sign-in, or restarting after an update) has moments with no process: wait this long.
+const GRACE: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Every running process as (pid, exe file name).
 fn processes() -> Vec<(u32, String)> {
@@ -46,7 +51,7 @@ fn open(pid: u32) -> Option<HANDLE> {
 impl OwnerWatch {
     /// Watch one process (the `--quit-with` argument).
     pub fn pid(pid: u32) -> Self {
-        let mut w = OwnerWatch { handles: HashMap::new(), exe: None, seen: true };
+        let mut w = OwnerWatch { handles: HashMap::new(), exe: None, seen: true, gone_since: None };
         if let Some(h) = open(pid) {
             w.handles.insert(pid, h);
         }
@@ -55,7 +60,7 @@ impl OwnerWatch {
 
     /// Watch every process running `exe` (e.g. "rustyfiles.exe"); ones that start later are picked up too.
     pub fn exe(exe: &str) -> Self {
-        OwnerWatch { handles: HashMap::new(), exe: Some(exe.to_string()), seen: false }
+        OwnerWatch { handles: HashMap::new(), exe: Some(exe.to_string()), seen: false, gone_since: None }
     }
 
     /// Called now and then: true once a process that was watched has exited (or, for `pid`, was already gone).
@@ -71,7 +76,12 @@ impl OwnerWatch {
             }
         }
         self.seen |= !self.handles.is_empty();
-        self.seen && self.handles.is_empty()
+        if !self.seen || !self.handles.is_empty() {
+            self.gone_since = None;
+            return false;
+        }
+        // one given process is gone for good; a name may come back
+        self.exe.is_none() || self.gone_since.get_or_insert_with(std::time::Instant::now).elapsed() >= GRACE
     }
 }
 

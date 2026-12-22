@@ -23,6 +23,7 @@ use island_core::calendar::{self, CalDate, CalOccurrence};
 use island_core::clipboard::{Entry as ClipEntry, History, preview};
 use island_core::clock;
 use island_core::cover::{Cover, Rect};
+use island_core::devices::Kind;
 use island_core::flip;
 use island_core::geometry::{self, Layout, RectF};
 use island_core::i18n::{Arg, Catalog};
@@ -218,6 +219,11 @@ fn load_settings() -> Settings {
     match std::fs::read_to_string(&path) {
         Ok(text) => match Settings::parse(&text) {
             Ok(s) => {
+                win::log::log(&format!(
+                    "start with Windows: {}{}",
+                    s.start_with_windows,
+                    if win::startup::disabled_by_windows() { " (disabled in Task Manager)" } else { "" }
+                ));
                 // The store keeps each version in its own folder, so the Run entry written by an older version points at a
                 // folder that no longer exists after an update: write it again at every start.
                 if s.start_with_windows {
@@ -324,6 +330,19 @@ fn dark_now(window: &Window, override_dark: Option<bool>) -> bool {
 pub fn run() {
     win::log::install_panic_hook();
     let quit = std::env::args().any(|a| a == "--quit");
+    // taking over from an older version: wait for it to leave
+    let mut args = std::env::args();
+    if args.any(|a| a == "--after") {
+        if let Some(pid) = args.next().and_then(|p| p.parse().ok()) {
+            let mut old = win::owner::OwnerWatch::pid(pid);
+            for _ in 0..100 {
+                if old.gone() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
     let Some(_guard) = win::instance::acquire(quit) else {
         return;
     };
@@ -338,7 +357,16 @@ pub fn run() {
         .run(move |cx| {
             gpui_kit::init(cx);
             let settings = load_settings();
-            let Some(display) = cx.primary_display() else {
+            // right after sign-in the display may not be there yet
+            let mut found = cx.primary_display();
+            for _ in 0..40 {
+                if found.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+                found = cx.primary_display();
+            }
+            let Some(display) = found else {
                 win::log::log("no display");
                 return;
             };
@@ -430,6 +458,11 @@ struct IslandView {
     searching: bool,
     focus: FocusHandle,
     rx: Receiver<Event>,
+    tx: win::Tx,
+    /// The right-click menu is up: the panel stays as it is.
+    menu_open: bool,
+    devices: Vec<island_core::devices::Device>,
+    last_update_check: f64,
     media_cmd: Sender<Cmd>,
     toast_cmd: Sender<win::toasts::ToastCmd>,
     rows: Vec<Row>,
@@ -585,7 +618,8 @@ impl IslandView {
         win::sysinfo::spawn(tx.clone());
         win::calendar::spawn(tx.clone());
         win::osd::spawn();
-        let media_cmd = win::media::spawn(tx);
+        win::devices::spawn(tx.clone());
+        let media_cmd = win::media::spawn(tx.clone());
         win::CLIPBOARD_ON.store(true, Ordering::Relaxed);
         win::TOASTS_ON.store(true, Ordering::Relaxed);
         win::MUSIC_ON.store(true, Ordering::Relaxed);
@@ -714,6 +748,10 @@ impl IslandView {
             searching: false,
             focus: cx.focus_handle(),
             rx,
+            tx,
+            menu_open: false,
+            devices: Vec::new(),
+            last_update_check: 0.0,
             media_cmd,
             toast_cmd,
             rows: Vec::new(),
@@ -830,6 +868,20 @@ impl IslandView {
             }
         }
 
+        // The store installed a newer version beside this one (and is deleting this one): move over to it.
+        if now - self.last_update_check > 15.0 {
+            self.last_update_check = now;
+            if let Some(exe) = win::update::installed_elsewhere() {
+                if self.settings.start_with_windows {
+                    win::startup::set_to(&exe);
+                }
+                if win::update::hand_over(&exe) {
+                    cx.quit();
+                    return Duration::from_millis(32);
+                }
+            }
+        }
+
         let cursor = win::window::cursor();
         let scale = self.scale;
         let (mut px_, mut py_) = cursor
@@ -883,7 +935,7 @@ impl IslandView {
         let mode_before = self.island.mode();
         let vis_before = self.island.visible();
         let rev_before = self.island.revealed();
-        self.island.pointer(now, inside);
+        self.island.pointer(now, inside || self.menu_open);
         self.island.tick(now);
         if !rev_before && self.island.revealed() && self.island.hidden_by_fullscreen() {
             if let Some(h) = self.hwnd {
@@ -1080,6 +1132,20 @@ impl IslandView {
                     self.cal_events = occurrences;
                 }
                 Event::ToastAccess(ok) => self.toast_access = Some(ok),
+                Event::Devices(found) => self.devices = found,
+                Event::Menu(choice) => {
+                    self.menu_open = false;
+                    match choice {
+                        Some(1) => {
+                            self.island.pointer(now, true);
+                            self.island.click(now);
+                            self.island.select_tab(Tab::Settings);
+                        }
+                        Some(2) => self.island.toggle_pin(now),
+                        Some(3) => cx.quit(),
+                        _ => {}
+                    }
+                }
                 Event::ToastIcon { id, icon } => {
                     if self.feed.items().any(|x| x.id == id) {
                         self.keep_img(&icon);
@@ -1400,6 +1466,7 @@ impl IslandView {
     fn rows_in_tab(&self) -> usize {
         match self.island.tab() {
             Tab::Notifications => self.feed.len(),
+            Tab::Devices => self.devices.len(),
             Tab::Clipboard => self.clip_entries().len(),
             Tab::Calendar if self.cal_month => 2,
             _ => 1,
@@ -1543,6 +1610,9 @@ impl IslandView {
         f(&mut self.settings);
         self.settings = self.settings.clone().sanitized();
         save_settings(&self.settings);
+        if self.settings.start_with_windows && !before.start_with_windows {
+            win::startup::allow();
+        }
         let s = self.settings.clone();
         self.island.set_timing(timing(&s));
         let mut tabs = s.tabs();
@@ -1930,7 +2000,7 @@ impl IslandView {
         div()
             .id(id)
             .w(px(26.0 * k))
-            .h(px(20.0 * k))
+            .h(px(26.0 * k))
             .flex()
             .flex_col()
             .items_center()
@@ -1967,6 +2037,7 @@ impl IslandView {
                 Tab::Timer => ("tab-timer", IconName::Timer.path()),
                 Tab::Notifications => ("tab-notif", IconName::Bell.path()),
                 Tab::Clipboard => ("tab-clip", IconName::Clipboard.path()),
+                Tab::Devices => ("tab-devices", "icons/bluetooth.svg".into()),
                 Tab::Settings => ("tab-settings", IconName::Settings.path()),
             };
             icons = icons.child(self.tab_icon(tab, id, path, on_dark_media, cx));
@@ -2004,10 +2075,21 @@ impl IslandView {
             self.pal.dim
         };
 
+        let hwnd = self.hwnd;
+        let view_scale = self.scale;
         div()
             .w_full()
             .flex_none()
             .h(px(26.0 * k))
+            .on_mouse_down(MouseButton::Left, move |e, window, _| {
+                let at = hwnd.map(|h| (win::window::placement(h), win::window::client_origin_in_window(h), win::window::cursor()));
+                win::log::log(&format!(
+                    "tab click at {:?}, scale {}/{}, window/origin/cursor {at:?}",
+                    e.position,
+                    window.scale_factor(),
+                    view_scale
+                ));
+            })
             .flex()
             .flex_row()
             .items_center()
@@ -2018,11 +2100,22 @@ impl IslandView {
                     .id("pin")
                     .absolute()
                     .left(px(0.0))
-                    .top(px(8.0 * k))
-                    .size(px(8.0 * k))
-                    .rounded_full()
+                    .top(px(3.0 * k))
+                    .size(px(20.0 * k))
+                    .rounded(px(6.0 * k))
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .cursor_pointer()
-                    .bg(rgb(if pinned { ACCENT } else { 0x6b4a14 }))
+                    // faint until it is on: a soft chip and a bright pin say "kept open"
+                    .when(pinned, |d| d.bg(rgba(if on_dark_media { 0xffffff1f } else { self.pal.hover })))
+                    .child(
+                        div().opacity(if pinned { 1.0 } else if self.pin_hover { 0.75 } else { 0.32 }).child(Self::icon(
+                            "icons/pin.svg",
+                            11.0 * k,
+                            if on_dark_media { 0xf2f2f5 } else { self.pal.text },
+                        )),
+                    )
                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                         this.pin_hover = *hovered;
                         cx.notify();
@@ -2037,7 +2130,7 @@ impl IslandView {
                 d.child(
                     div()
                         .absolute()
-                        .left(px(14.0 * k))
+                        .left(px(24.0 * k))
                         .top(px(4.0 * k))
                         .px(px(6.0 * k))
                         .py(px(1.5 * k))
@@ -2094,6 +2187,7 @@ impl IslandView {
             Tab::Timer => self.timer_body(now, cx).into_any_element(),
             Tab::Notifications => self.notifications_body(window, cx).into_any_element(),
             Tab::Clipboard => self.clipboard_body(cx).into_any_element(),
+            Tab::Devices => self.devices_body().into_any_element(),
             Tab::Settings => self.settings_body(cx).into_any_element(),
         }
     }
@@ -3830,6 +3924,103 @@ impl IslandView {
         col
     }
 
+    /// One card per device: what it is, its name, its level and a bar.
+    fn devices_body(&self) -> impl IntoElement {
+        let k = self.layout.scale;
+        let p = self.pal;
+        let mut list: Vec<(SharedString, &str, u8, bool)> = self
+            .devices
+            .iter()
+            .map(|d| {
+                let icon = match d.kind {
+                    Kind::Mouse => "icons/mouse.svg",
+                    Kind::Keyboard => "icons/keyboard.svg",
+                    Kind::Headphones => "icons/headphones.svg",
+                    Kind::Speaker => "icons/speaker.svg",
+                    Kind::Controller => "icons/gamepad-2.svg",
+                    Kind::Pen => "icons/pen.svg",
+                    Kind::Phone => "icons/smartphone.svg",
+                    Kind::Other => "icons/bluetooth.svg",
+                };
+                (d.name.clone().into(), icon, d.percent, false)
+            })
+            .collect();
+        let battery = self.sysinfo.battery;
+        if let (true, Some(percent)) = (battery.present, battery.percent) {
+            list.insert(0, (self.tr("This PC").to_string().into(), "icons/laptop.svg", percent, battery.charging));
+        }
+        if list.is_empty() {
+            return div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(4.0 * k))
+                .child(Self::icon("icons/bluetooth.svg", 20.0 * k, p.dim))
+                .child(div().text_color(rgb(p.text)).child(self.tr("No device reports a battery")))
+                .child(
+                    div()
+                        .text_size(px(11.0 * k))
+                        .text_color(rgb(p.dim))
+                        .child(self.tr("Bluetooth devices show here; USB dongle ones can't.")),
+                )
+                .into_any_element();
+        }
+        let cards = list.into_iter().take(9).map(|(name, icon, percent, charging)| {
+            let level = if charging {
+                0x34c759
+            } else if percent <= 15 {
+                0xff453a
+            } else if percent <= 30 {
+                0xffb020
+            } else {
+                0x34c759
+            };
+            div()
+                .w(relative(0.318))
+                .h(px(92.0 * k))
+                .p(px(10.0 * k))
+                .rounded(px(14.0 * k))
+                .bg(rgba(p.card))
+                .flex()
+                .flex_col()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_between()
+                        .items_center()
+                        .child(Self::icon(icon, 18.0 * k, p.text))
+                        .child(
+                            div()
+                                .font_family(self.display_font.clone())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(17.0 * k))
+                                .text_color(rgb(p.text))
+                                .child(format!("{percent}%")),
+                        ),
+                )
+                .child(div().truncate().text_size(px(11.5 * k)).text_color(rgb(p.dim)).child(name))
+                .child(
+                    div().w_full().h(px(4.0 * k)).rounded_full().bg(rgba(p.track)).child(
+                        div().h_full().rounded_full().w(relative(percent as f32 / 100.0)).bg(rgb(level)),
+                    ),
+                )
+        });
+        div()
+            .flex_1()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .content_start()
+            .gap(px(8.0 * k))
+            .pt(px(4.0 * k))
+            .children(cards)
+            .into_any_element()
+    }
+
     fn calendar_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let k = self.layout.scale;
         let p = self.pal;
@@ -4295,31 +4486,21 @@ impl IslandView {
 
     /// Right click anywhere on the island: Settings, pin, quit.
     fn context_menu(&mut self, cx: &mut Context<Self>) {
-        let Some(h) = self.hwnd else { return };
+        if self.menu_open {
+            return;
+        }
+        self.menu_open = true;
         let pinned = self.island.pinned();
         let items = vec![
-            (1, self.tr("Settings")),
-            (2, if pinned { self.tr("Unpin: let it close") } else { self.tr("Pin: keep it open") }),
+            (1, self.tr("Settings").to_string()),
+            (2, if pinned { self.tr("Unpin: let it close") } else { self.tr("Pin: keep it open") }.to_string()),
             (0, String::new()),
-            (3, self.tr("Exit")),
+            (3, self.tr("Exit").to_string()),
         ];
-        match win::window::popup_menu(h, &items) {
-            Some(1) => {
-                let now = self.now();
-                self.island.pointer(now, true);
-                self.island.click(now);
-                self.island.select_tab(Tab::Settings);
-            }
-            Some(2) => {
-                let now = self.now();
-                self.island.toggle_pin(now);
-            }
-            Some(3) => {
-                cx.quit();
-                return;
-            }
-            _ => {}
-        }
+        let tx = self.tx.clone();
+        win::window::popup_menu(items, move |choice| {
+            let _ = tx.send(Event::Menu(choice));
+        });
         cx.notify();
     }
 
