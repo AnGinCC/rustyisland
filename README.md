@@ -1,4 +1,7 @@
-# rustyisland
+# rustyisland <img width="60" height="25" alt="Code_Generated_Image" src="https://github.com/user-attachments/assets/41988f07-8814-4fa4-a27a-343cc8f1ce37" />
+
+
+
 
 A notch / pill / island for Windows, as a [rustyfiles](https://github.com/gelenmedya/rustyfiles) add-on.
 
