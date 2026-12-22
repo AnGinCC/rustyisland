@@ -463,6 +463,7 @@ struct IslandView {
     menu_open: bool,
     devices: Vec<island_core::devices::Device>,
     last_update_check: f64,
+    last_topmost: f64,
     media_cmd: Sender<Cmd>,
     toast_cmd: Sender<win::toasts::ToastCmd>,
     rows: Vec<Row>,
@@ -752,6 +753,7 @@ impl IslandView {
             menu_open: false,
             devices: Vec::new(),
             last_update_check: 0.0,
+            last_topmost: 0.0,
             media_cmd,
             toast_cmd,
             rows: Vec::new(),
@@ -879,6 +881,16 @@ impl IslandView {
                     cx.quit();
                     return Duration::from_millis(32);
                 }
+            }
+        }
+
+        // Another topmost window (an OSD, a tooltip, another app's overlay) can land above the island and stay
+        // there — nothing tells us it happened, so while the island is on screen re-assert topmost twice a second.
+        // Not while our own context menu is up: it must stay above the island.
+        if self.island.visible() && !self.menu_open && now - self.last_topmost > 0.5 {
+            self.last_topmost = now;
+            if let Some(h) = self.hwnd {
+                win::window::force_topmost(h);
             }
         }
 
